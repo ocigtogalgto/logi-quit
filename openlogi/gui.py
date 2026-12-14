@@ -32,7 +32,8 @@ SIDE_BUTTONS = ((4, "forward button"), (3, "back button"))
 BACKUP_DIR = config.config_path().parent / "backups"
 
 BLACK = "#000000"
-WHITE = "#00b8fc"
+WHITE = "#ffffff"
+BLUE = "#00b8fc"
 FONT = "Segoe UI"
 POLL_SECONDS = 4
 
@@ -213,9 +214,12 @@ class App:
         st.configure("Panel.TLabel", background=BLACK, foreground=WHITE)
         st.configure("Head.TLabel", background=BLACK, foreground=WHITE,
                      font=(FONT + " Semibold", 11))
-        st.configure("Title.TLabel", background=BLACK, foreground=WHITE,
+        st.configure("Title.TLabel", background=BLACK, foreground=BLUE,
                      font=(FONT + " Semibold", 16))
         st.configure("Sub.TLabel", background=BLACK, foreground=WHITE)
+        st.configure("Info.TLabel", background=BLACK, foreground=BLUE)
+        st.configure("BlueHead.TLabel", background=BLACK, foreground=BLUE,
+                     font=(FONT + " Semibold", 11))
         for w in ("TRadiobutton", "TCheckbutton"):
             st.configure(w, background=BLACK, foreground=WHITE,
                          indicatorbackground=BLACK, indicatorforeground=WHITE,
@@ -250,7 +254,7 @@ class App:
         top.pack(fill="x")
         self.title_lbl = ttk.Label(top, text="looking for your mouse...", style="Title.TLabel")
         self.title_lbl.pack(anchor="w")
-        self.sub_lbl = ttk.Label(top, text="", style="Sub.TLabel")
+        self.sub_lbl = ttk.Label(top, text="", style="Info.TLabel")
         self.sub_lbl.pack(anchor="w")
 
         body = ttk.Frame(r, padding=(18, 4, 18, 8))
@@ -308,12 +312,12 @@ class App:
         self.btn_note.pack(side="left", padx=10)
         self._sync_key_entries()
 
-        p = self._panel(body, "polling rate")
+        p = self._panel(body, "polling rate", blue=False)
         self.rate_panel = p
         self.rate_frame = ttk.Frame(p, style="Panel.TFrame")
         self.rate_frame.pack(fill="x")
 
-        p = self._panel(body, "where settings live")
+        p = self._panel(body, "mode")
         ttk.Radiobutton(p, text="onboard memory", variable=self.mode_var, value=MODE_ONBOARD,
                         command=lambda: self._send(self.worker.job_set_mode, MODE_ONBOARD)
                         ).pack(anchor="w")
@@ -330,10 +334,10 @@ class App:
         self.toast.pack(side="left")
         ttk.Label(bar, text=f"v{__version__}", style="Sub.TLabel").pack(side="right")
 
-    def _panel(self, parent, title):
+    def _panel(self, parent, title, blue=True):
         outer = ttk.Frame(parent, style="Panel.TFrame", padding=(0, 10))
         outer.pack(fill="x", pady=4)
-        ttk.Label(outer, text=title, style="Head.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(outer, text=title, style="BlueHead.TLabel" if blue else "Head.TLabel").pack(anchor="w", pady=(0, 6))
         return outer
 
     def _paint_stages(self):
