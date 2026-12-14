@@ -81,7 +81,20 @@ class Worker(threading.Thread):
         self.post("status", {"connected": False, "message": msg})
 
     def _connect(self):
-        self.mouse = Mouse.open()
+        mice = Mouse.open_all()
+        names = []
+        for x in mice:
+            try:
+                names.append(x.name())
+            except (HidppError, NoReply):
+                names.append("unknown mouse")
+        want = self.cfg.get("mouse")
+        pick = names.index(want) if want in names else 0
+        self.mouse = mice[pick]
+        for i, x in enumerate(mice):
+            if i != pick and x.t is not self.mouse.t:
+                x.t.close()
+        self.post("mice", {"names": names, "current": names[pick]})
         m = self.mouse
         if self.cfg["software_mode"] and self.cfg["reapply_on_reconnect"]:
             self._apply_saved()
@@ -253,6 +266,14 @@ class Worker(threading.Thread):
         self._read_hits()
         self.post("toast", "hits settings saved to the mouse")
 
+    def job_switch(self, name):
+        self.cfg["mouse"] = name
+        config.save(self.cfg)
+        if self.mouse:
+            self.mouse.close()
+        self.mouse = None
+        self._connect()
+
     def job_save_cfg(self, cfg):
         self.cfg.update(cfg)
         config.save(self.cfg)
@@ -331,6 +352,16 @@ class App:
         self.title_lbl.pack(anchor="w")
         self.sub_lbl = ttk.Label(top, text="", style="Info.TLabel")
         self.sub_lbl.pack(anchor="w")
+        self._mouse_names = {}
+        self.pick_frame = ttk.Frame(top)
+        ttk.Label(self.pick_frame, text="mouse", style="Sub.TLabel").pack(side="left")
+        self.pick_var = tk.StringVar()
+        self.pick_cb = ttk.Combobox(self.pick_frame, textvariable=self.pick_var,
+                                    state="readonly", width=28)
+        self.pick_cb.pack(side="left", padx=(8, 0))
+        self.pick_cb.bind("<<ComboboxSelected>>",
+                          lambda _e: self._send(self.worker.job_switch,
+                                               self._mouse_names.get(self.pick_var.get())))
 
         body = ttk.Frame(r, padding=(18, 4, 18, 8))
         body.pack(fill="both", expand=True)
@@ -542,6 +573,15 @@ class App:
                 choice.set(lc(describe(a)))
             self.btn_rows.append((idx, choice, keys, ent))
         self._sync_key_entries()
+
+    def _on_mice(self, d):
+        self.pick_cb.configure(values=[lc(n) for n in d["names"]])
+        self._mouse_names = {lc(n): n for n in d["names"]}
+        self.pick_var.set(lc(d["current"]))
+        if len(d["names"]) > 1:
+            self.pick_frame.pack(anchor="w", pady=(6, 0))
+        else:
+            self.pick_frame.pack_forget()
 
     def _on_hits(self, values):
         for vs, v in zip(self.hits_vars, values):

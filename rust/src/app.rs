@@ -1,0 +1,555 @@
+use crate::config::{self, Config};
+use crate::device::{Mouse, LOD_NAMES, MODE_HOST, MODE_ONBOARD};
+use crate::hid::Error;
+use crate::onboard::{parse_keys, Action, Onboard, FUNCTIONS, MEDIA, MOUSE};
+use eframe::egui::{self, Color32, RichText};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const BLACK: Color32 = Color32::BLACK;
+const WHITE: Color32 = Color32::WHITE;
+const BLUE: Color32 = Color32::from_rgb(0, 184, 252);
+const KEY_CHOICE: &str = "key combo...";
+
+enum Job {
+    SetDpi(u16),
+    SaveStages(Vec<u16>, usize),
+    SetLod(u8),
+    SaveHits(Vec<(u8, u8, u8)>),
+    SetRate(u32),
+    SetMode(u8),
+    SaveButtons(Vec<(usize, Action)>),
+    Switch(String),
+}
+
+enum Msg {
+    Device { name: String, link: String, fw: String, dmin: u16, dmax: u16, rates: Vec<u32>, lod: bool, hits: Option<(u8, u8, u8)> },
+    Mice(Vec<String>, String),
+    State { battery: Option<(u8, String)>, dpi: Option<u16>, rate: Option<u32>, mode: Option<u8>, lod: Option<u8> },
+    Buttons(Result<(Vec<Action>, Vec<String>), String>),
+    Hits(Vec<(u8, u8, u8)>),
+    Toast(String),
+    Gone(String),
+}
+
+struct Worker {
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+    mouse: Option<Mouse>,
+    cfg: Config,
+}
+
+impl Worker {
+    fn post(&self, m: Msg) {
+        let _ = self.tx.send(m);
+        self.ctx.request_repaint();
+    }
+
+    fn toast(&self, s: impl Into<String>) {
+        self.post(Msg::Toast(s.into()));
+    }
+
+    fn run(mut self, rx: Receiver<Job>) {
+        let mut last = Instant::now() - Duration::from_secs(10);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(job) => {
+                    let r = self.job(job);
+                    self.check(r);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(_) => {}
+            }
+            if last.elapsed() > Duration::from_secs(4) {
+                last = Instant::now();
+                let r = self.poll();
+                self.check(r);
+            }
+        }
+    }
+
+    fn check(&mut self, r: Result<(), Error>) {
+        if let Err(e) = r {
+            match e {
+                Error::Offline(_) | Error::NoReply | Error::Io(_) => {
+                    self.mouse = None;
+                    self.post(Msg::Gone(e.to_string()));
+                }
+                e => self.toast(e.to_string()),
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), Error> {
+        match &self.mouse {
+            None => self.connect(),
+            Some(m) if !m.alive() => Err(Error::Offline(8)),
+            Some(_) => self.refresh(true),
+        }
+    }
+
+    fn connect(&mut self) -> Result<(), Error> {
+        let mice = Mouse::open_all()?;
+        let names: Vec<String> = mice.iter().map(|m| m.name()).collect();
+        let pick = self.cfg.mouse.as_ref().and_then(|w| names.iter().position(|n| n == w)).unwrap_or(0);
+        let mut m = mice.into_iter().nth(pick).unwrap();
+        self.post(Msg::Mice(names.clone(), names[pick].clone()));
+        let caps = m.dpi_caps().ok();
+        self.post(Msg::Device {
+            name: names[pick].clone(),
+            link: m.link.to_string(),
+            fw: m.firmware(),
+            dmin: caps.as_ref().map(|c| c.min).unwrap_or(0),
+            dmax: caps.as_ref().map(|c| c.max).unwrap_or(0),
+            rates: m.report_rates(),
+            lod: m.lod_supported(),
+            hits: if m.has_hits() { m.hits_caps().ok() } else { None },
+        });
+        self.mouse = Some(m);
+        self.read_buttons();
+        self.read_hits();
+        self.refresh(false)
+    }
+
+    fn read_buttons(&self) {
+        let m = match &self.mouse { Some(m) => m, None => return };
+        let r = Onboard::new(&m.h).and_then(|ob| Ok((ob.read_buttons()?, ob.button_names())));
+        self.post(Msg::Buttons(r.map_err(|e| e.to_string())));
+    }
+
+    fn read_hits(&self) {
+        let m = match &self.mouse { Some(m) => m, None => return };
+        if !m.has_hits() {
+            return;
+        }
+        let v: Vec<(u8, u8, u8)> = (0..2u8)
+            .filter_map(|b| m.get_hits(b).ok().map(|h| (h.actuation, h.rapid, h.haptics)))
+            .collect();
+        self.post(Msg::Hits(v));
+    }
+
+    fn refresh(&self, light: bool) -> Result<(), Error> {
+        let m = match &self.mouse { Some(m) => m, None => return Ok(()) };
+        let battery = m.battery();
+        if light {
+            self.post(Msg::State { battery, dpi: None, rate: None, mode: None, lod: None });
+        } else {
+            self.post(Msg::State { battery, dpi: m.get_dpi().ok(), rate: m.get_rate(), mode: m.get_mode(), lod: m.get_lod() });
+        }
+        Ok(())
+    }
+
+    fn job(&mut self, job: Job) -> Result<(), Error> {
+        if let Job::Switch(name) = job {
+            self.cfg.mouse = Some(name);
+            config::save(&self.cfg);
+            self.mouse = None;
+            return self.connect();
+        }
+        let m = match self.mouse.as_mut() { Some(m) => m, None => { self.toast("mouse not connected"); return Ok(()) } };
+        match job {
+            Job::SetDpi(d) => {
+                m.set_mode(MODE_HOST)?;
+                let got = m.set_dpi(d)?;
+                self.refresh(false)?;
+                self.toast(format!("dpi set to {got} (not saved to the mouse)"));
+            }
+            Job::SaveStages(stages, active) => {
+                let caps = m.dpi_caps()?;
+                let s: Vec<u16> = stages.iter().map(|d| if *d == 0 { 0 } else { caps.snap(*d) }).collect();
+                Onboard::new(&m.h)?.set_stages(&s, active, None)?;
+                self.cfg.dpi_stages = stages;
+                self.cfg.active_stage = active;
+                config::save(&self.cfg);
+                self.refresh(false)?;
+                self.toast("dpi stages saved to the mouse");
+            }
+            Job::SetLod(l) => {
+                m.set_lod(l)?;
+                self.refresh(false)?;
+                self.toast(format!("lift-off distance set to {}", LOD_NAMES[l as usize]));
+            }
+            Job::SaveHits(v) => {
+                for (b, (a, r, h)) in v.iter().enumerate() {
+                    m.set_hits(b as u8, *a, *r, *h)?;
+                }
+                self.read_hits();
+                self.toast("hits settings saved to the mouse");
+            }
+            Job::SetRate(hz) => {
+                let got = m.set_rate(hz)?;
+                self.refresh(false)?;
+                self.toast(format!("polling rate set to {got} hz"));
+            }
+            Job::SetMode(mode) => {
+                m.set_mode(mode)?;
+                self.refresh(false)?;
+                self.toast(if mode == MODE_ONBOARD { "using onboard memory" } else { "software mode" });
+            }
+            Job::SaveButtons(changes) => {
+                Onboard::new(&m.h)?.set_buttons(&changes)?;
+                self.read_buttons();
+                self.refresh(false)?;
+                self.toast("buttons saved to the mouse");
+            }
+            Job::Switch(_) => {}
+        }
+        Ok(())
+    }
+}
+
+struct BtnRow {
+    idx: usize,
+    name: String,
+    choice: String,
+    keys: String,
+}
+
+pub struct App {
+    jobs: Sender<Job>,
+    rx: Receiver<Msg>,
+    cfg: Config,
+    connected: bool,
+    title: String,
+    sub: String,
+    mice: Vec<String>,
+    current: String,
+    battery: Option<(u8, String)>,
+    dpi_now: Option<u16>,
+    stages: Vec<String>,
+    active: usize,
+    rates: Vec<u32>,
+    rate: Option<u32>,
+    lod_ok: bool,
+    lod: Option<u8>,
+    hits_caps: Option<(u8, u8, u8)>,
+    hits: Vec<(u8, u8, u8)>,
+    buttons: Vec<BtnRow>,
+    buttons_err: Option<String>,
+    mode: Option<u8>,
+    toast: String,
+}
+
+fn choices() -> Vec<String> {
+    let mut v: Vec<String> = MOUSE.iter().map(|(n, _)| n.to_string()).collect();
+    v.push(KEY_CHOICE.into());
+    v.extend(MEDIA.iter().map(|(n, _)| n.to_string()));
+    v.extend(FUNCTIONS.iter().map(|(n, _)| n.to_string()));
+    v.push("disabled".into());
+    v
+}
+
+fn choice_action(c: &str, keys: &str) -> Result<Option<Action>, String> {
+    if c == KEY_CHOICE {
+        let (m, k) = parse_keys(keys)?;
+        return Ok(Some(Action::Keys(m, k)));
+    }
+    if c == "disabled" {
+        return Ok(Some(Action::Disabled));
+    }
+    if let Some((_, v)) = MOUSE.iter().find(|(n, _)| *n == c) {
+        return Ok(Some(Action::Mouse(*v)));
+    }
+    if let Some((_, v)) = MEDIA.iter().find(|(n, _)| *n == c) {
+        return Ok(Some(Action::Media(*v)));
+    }
+    if let Some((_, v)) = FUNCTIONS.iter().find(|(n, _)| *n == c) {
+        return Ok(Some(Action::Function(*v)));
+    }
+    Ok(None)
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext) -> App {
+        let ctx = cc.egui_ctx.clone();
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = BLACK;
+        v.window_fill = BLACK;
+        v.extreme_bg_color = BLACK;
+        v.override_text_color = Some(WHITE);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
+            w.bg_fill = BLACK;
+            w.weak_bg_fill = BLACK;
+            w.bg_stroke = egui::Stroke::new(1.0_f32, WHITE);
+            w.fg_stroke = egui::Stroke::new(1.0_f32, WHITE);
+        }
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.0_f32, BLACK);
+        v.selection.bg_fill = WHITE;
+        v.selection.stroke = egui::Stroke::new(1.0_f32, BLACK);
+        ctx.set_visuals(v);
+        let cfg = config::load();
+        let (jtx, jrx) = channel();
+        let (mtx, mrx) = channel();
+        let w = Worker { tx: mtx, ctx: ctx.clone(), mouse: None, cfg: cfg.clone() };
+        std::thread::spawn(move || w.run(jrx));
+        App {
+            jobs: jtx, rx: mrx,
+            stages: cfg.dpi_stages.iter().map(|d| d.to_string()).collect(),
+            active: cfg.active_stage, cfg,
+            connected: false, title: "looking for your mouse...".into(), sub: String::new(),
+            mice: vec![], current: String::new(), battery: None, dpi_now: None,
+            rates: vec![], rate: None, lod_ok: false, lod: None, hits_caps: None, hits: vec![],
+            buttons: vec![], buttons_err: None, mode: None, toast: String::new(),
+        }
+    }
+
+    fn send(&mut self, j: Job) {
+        if !self.connected {
+            self.toast = "mouse not connected".into();
+            return;
+        }
+        let _ = self.jobs.send(j);
+    }
+
+    fn pump(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Device { name, link, fw, dmin, dmax, rates, lod, hits } => {
+                    self.connected = true;
+                    self.title = name.to_lowercase();
+                    self.sub = format!("{link}   firmware: {fw}   dpi {dmin}-{dmax}").to_lowercase();
+                    self.rates = rates;
+                    self.lod_ok = lod;
+                    self.hits_caps = hits;
+                    self.toast = "connected".into();
+                }
+                Msg::Mice(n, c) => {
+                    self.mice = n;
+                    self.current = c;
+                }
+                Msg::State { battery, dpi, rate, mode, lod } => {
+                    if battery.is_some() {
+                        self.battery = battery;
+                    }
+                    if let Some(d) = dpi {
+                        self.dpi_now = Some(d);
+                        if let Some(i) = self.stages.iter().position(|s| s.trim() == d.to_string()) {
+                            self.active = i;
+                        }
+                    }
+                    if rate.is_some() {
+                        self.rate = rate;
+                    }
+                    if mode.is_some() {
+                        self.mode = mode;
+                    }
+                    if lod.is_some() {
+                        self.lod = lod;
+                    }
+                }
+                Msg::Buttons(Ok((acts, names))) => {
+                    self.buttons_err = None;
+                    let mut idx: Vec<usize> = (3..acts.len()).collect();
+                    idx.sort_by_key(|i| (match names[*i].as_str() { "forward button" => 0, "back button" => 1, _ => 2 }, *i));
+                    self.buttons = idx.into_iter().map(|i| {
+                        let (choice, keys) = match &acts[i] {
+                            Action::Keys(m, k) => (KEY_CHOICE.to_string(), crate::onboard::keys_text(*m, *k)),
+                            a => (a.label(), String::new()),
+                        };
+                        BtnRow { idx: i, name: names[i].clone(), choice, keys }
+                    }).collect();
+                }
+                Msg::Buttons(Err(e)) => {
+                    self.buttons.clear();
+                    self.buttons_err = Some(e);
+                }
+                Msg::Hits(v) => self.hits = v,
+                Msg::Toast(t) => self.toast = t.to_lowercase(),
+                Msg::Gone(t) => {
+                    self.connected = false;
+                    self.title = "mouse not connected".into();
+                    self.sub = t.to_lowercase();
+                    self.battery = None;
+                }
+            }
+        }
+    }
+}
+
+fn head(ui: &mut egui::Ui, t: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(t).color(BLUE).size(15.0).strong());
+    ui.add_space(4.0);
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        self.pump();
+        egui::TopBottomPanel::bottom("bar").frame(egui::Frame::none().fill(BLACK).inner_margin(12.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.toast);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
+                });
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BLACK).inner_margin(18.0)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.body(ui));
+        });
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+impl App {
+    fn body(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(&self.title).color(BLUE).size(22.0).strong());
+        ui.label(RichText::new(&self.sub).color(BLUE));
+        if self.mice.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("mouse");
+                let mut pick = self.current.clone();
+                egui::ComboBox::from_id_salt("mouse").selected_text(pick.to_lowercase()).show_ui(ui, |ui| {
+                    for n in &self.mice {
+                        ui.selectable_value(&mut pick, n.clone(), n.to_lowercase());
+                    }
+                });
+                if pick != self.current {
+                    self.current = pick.clone();
+                    self.send(Job::Switch(pick));
+                }
+            });
+        }
+
+        head(ui, "battery");
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(176.0, 18.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect_stroke(egui::Rect::from_min_size(rect.min, egui::vec2(170.0, 18.0)), 0.0, egui::Stroke::new(1.0_f32, WHITE));
+            p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(170.0, 5.0), egui::vec2(4.0, 8.0)), 0.0, WHITE);
+            if let Some((pct, _)) = &self.battery {
+                let w = 166.0 * (*pct as f32 / 100.0);
+                p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 2.0), egui::vec2(w, 14.0)), 0.0, WHITE);
+            }
+            ui.label(match &self.battery { Some((p, s)) => format!("{p}%   {s}"), None => "-".into() });
+        });
+
+        head(ui, "dpi");
+        ui.label(match self.dpi_now { Some(d) => format!("current: {d} dpi"), None => "current: -".into() });
+        ui.horizontal(|ui| {
+            for i in 0..5 {
+                ui.vertical(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.stages[i]).desired_width(60.0).horizontal_align(egui::Align::Center));
+                    let on = i == self.active;
+                    let b = egui::Button::new(RichText::new(format!("stage {}", i + 1)).color(if on { BLACK } else { WHITE }))
+                        .fill(if on { WHITE } else { BLACK }).min_size(egui::vec2(60.0, 0.0));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(b).clicked() || enter {
+                        self.active = i;
+                        if let Ok(d) = self.stages[i].trim().parse::<u16>() {
+                            self.send(Job::SetDpi(d));
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("save stages to mouse").clicked() {
+                match self.stages.iter().map(|s| s.trim().parse::<u16>()).collect::<Result<Vec<_>, _>>() {
+                    Ok(v) => { let a = self.active; self.send(Job::SaveStages(v, a)); }
+                    Err(_) => self.toast = "dpi stages must be numbers".into(),
+                }
+            }
+            if self.lod_ok {
+                ui.add_space(12.0);
+                ui.label("lift-off distance");
+                let mut l = self.lod.unwrap_or(2);
+                egui::ComboBox::from_id_salt("lod").selected_text(LOD_NAMES[l.min(2) as usize]).show_ui(ui, |ui| {
+                    for (i, n) in LOD_NAMES.iter().enumerate() {
+                        ui.selectable_value(&mut l, i as u8, *n);
+                    }
+                });
+                if Some(l) != self.lod && self.lod.is_some() {
+                    self.lod = Some(l);
+                    self.send(Job::SetLod(l));
+                }
+            }
+        });
+
+        if let Some((ma, mr, mh)) = self.hits_caps {
+            head(ui, "hits");
+            egui::Grid::new("hits").spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.label("");
+                ui.label("actuation");
+                ui.label("rapid trigger");
+                ui.label("haptics");
+                ui.end_row();
+                for (b, name) in ["left click", "right click"].iter().enumerate() {
+                    if b >= self.hits.len() {
+                        break;
+                    }
+                    ui.label(*name);
+                    let h = &mut self.hits[b];
+                    ui.add(egui::DragValue::new(&mut h.0).range(1..=ma));
+                    ui.add(egui::DragValue::new(&mut h.1).range(1..=mr));
+                    ui.add(egui::DragValue::new(&mut h.2).range(0..=mh));
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("save to mouse").clicked() && !self.hits.is_empty() {
+                    let v = self.hits.clone();
+                    self.send(Job::SaveHits(v));
+                }
+                ui.label("actuation 1 = shallowest, rapid trigger 1 = most sensitive, haptics 0 = off");
+            });
+        }
+
+        if !self.rates.is_empty() {
+            head(ui, "polling rate");
+            ui.horizontal_wrapped(|ui| {
+                let rates = self.rates.clone();
+                for hz in rates {
+                    if ui.radio(self.rate == Some(hz), format!("{hz} hz")).clicked() && self.rate != Some(hz) {
+                        self.rate = Some(hz);
+                        self.send(Job::SetRate(hz));
+                    }
+                }
+            });
+        }
+
+        head(ui, "buttons");
+        if let Some(e) = &self.buttons_err {
+            ui.label(format!("not available: {e}").to_lowercase());
+        } else {
+            let all = choices();
+            egui::Grid::new("btns").spacing([10.0, 6.0]).show(ui, |ui| {
+                for row in self.buttons.iter_mut() {
+                    ui.label(&row.name);
+                    egui::ComboBox::from_id_salt(("btn", row.idx)).width(190.0).selected_text(row.choice.clone()).show_ui(ui, |ui| {
+                        for c in &all {
+                            ui.selectable_value(&mut row.choice, c.clone(), c);
+                        }
+                    });
+                    ui.add_enabled(row.choice == KEY_CHOICE, egui::TextEdit::singleline(&mut row.keys).desired_width(130.0).hint_text("e.g. ctrl+c"));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            if ui.button("save to mouse").clicked() {
+                let mut changes = Vec::new();
+                for r in &self.buttons {
+                    match choice_action(&r.choice, &r.keys) {
+                        Ok(Some(a)) => changes.push((r.idx, a)),
+                        Ok(None) => {}
+                        Err(e) => { self.toast = format!("{}: {e}", r.name); return; }
+                    }
+                }
+                if !changes.is_empty() {
+                    self.toast = "saving to the mouse... don't unplug it".into();
+                    self.send(Job::SaveButtons(changes));
+                }
+            }
+        }
+
+        head(ui, "mode");
+        let mut mode = self.mode.unwrap_or(MODE_ONBOARD);
+        let before = mode;
+        ui.radio_value(&mut mode, MODE_ONBOARD, "onboard memory");
+        ui.radio_value(&mut mode, MODE_HOST, "software mode");
+        if mode != before {
+            self.mode = Some(mode);
+            self.send(Job::SetMode(mode));
+        }
+    }
+}

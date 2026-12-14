@@ -4,6 +4,7 @@ Talks to the vendor-specific HID collection (usage page 0xFF00) of a
 LIGHTSPEED receiver or a wired mouse, using HID++ "long" reports (20 bytes).
 """
 from __future__ import annotations
+import re
 
 import threading
 import time
@@ -70,19 +71,34 @@ def _import_hid():
     return hid
 
 
+def device_key(path, pid):
+    """Group the HID collections of one physical receiver/mouse together.
+    Windows gives every collection its own path, e.g.
+    HID#VID_046D&PID_C54D&MI_02&Col01#7&1a2b3c&0&0000#{guid}; two identical
+    receivers share the PID, so the PID alone is not enough."""
+    p = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
+    p = p.lower()
+    m = re.search(r"#([^#]*)#([^#]*)#", p)
+    if not m:
+        return (pid, p)
+    hw = re.sub(r"&col[0-9a-f]+", "", m.group(1))
+    inst = re.sub(r"&[0-9a-f]{4}$", "", m.group(2))
+    return (pid, hw, inst)
+
+
 def find_hidpp_interfaces():
-    """Return candidate HID++ interfaces as dicts with path/pid/kind/name."""
+    """Return candidate HID++ interfaces (one per physical receiver or wired mouse)."""
     hid = _import_hid()
     seen = {}
     for info in hid.enumerate(LOGITECH_VID, 0):
         if info.get("usage_page") != 0xFF00:
             continue
         pid = info["product_id"]
+        key = device_key(info["path"], pid)
         usage = info.get("usage", 0)
         # On Windows each report has its own collection; 0x0002 = long HID++.
-        # On Linux/macOS usage may be 0x0001 or absent; keep the best one per PID.
         score = 2 if usage == 0x0002 else 1
-        prev = seen.get(pid)
+        prev = seen.get(key)
         if prev is not None and info["path"] not in prev["paths"]:
             prev["paths"].append(info["path"])
         if pid in RECEIVER_PIDS:
@@ -94,14 +110,13 @@ def find_hidpp_interfaces():
             kind = "receiver" if "receiver" in prod else "wired"
             name = info.get("product_string") or f"Logitech device {pid:04X}"
         if prev is None:
-            seen[pid] = {
+            seen[key] = {
                 "path": info["path"], "paths": [info["path"]], "pid": pid,
                 "kind": kind, "name": name, "score": score,
                 "known": pid in RECEIVER_PIDS or pid in WIRED_PIDS,
             }
         elif score > prev["score"]:
             prev["path"], prev["score"] = info["path"], score
-    # Known Superlight hardware first.
     return sorted(seen.values(), key=lambda d: (not d["known"], d["pid"]))
 
 

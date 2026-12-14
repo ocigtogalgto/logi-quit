@@ -5,3 +5,6 @@ __pycache__/
 *-log.txt
 onboard-backup.json
 openlogi-report.txt
+rust/target/
+OpenLogi.exe
+build-log.txt

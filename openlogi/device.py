@@ -101,19 +101,20 @@ class Mouse:
 
     # -- discovery ---------------------------------------------------------
     @classmethod
-    def open(cls) -> "Mouse":
-        """Find and open the first reachable Logitech HID++ 2.0 mouse."""
+    def open_all(cls) -> list["Mouse"]:
+        """Open every reachable HID++ 2.0 mouse (several receivers may be plugged in)."""
         ifaces = find_hidpp_interfaces()
         if not ifaces:
             raise RuntimeError(
                 "No Logitech receiver or wired mouse found. Plug in the "
                 "LIGHTSPEED receiver or the USB cable.")
-        asleep = []
+        found, asleep = [], []
         for iface in ifaces:
             try:
                 t = HidTransport(iface["path"], iface.get("paths", ()))
             except OSError:
                 continue
+            mine = []
             nums = range(1, 7) if iface["kind"] == "receiver" else (0xFF,)
             for n in nums:
                 m = cls(t, n, "wireless" if n != 0xFF else "wired", iface["name"])
@@ -129,13 +130,36 @@ class Mouse:
                     asleep.append(f"#{n}:no-reply")
                     continue
                 if major >= 2:
-                    return m
-            t.close()
+                    mine.append(m)
+            if mine:
+                found += mine
+            else:
+                t.close()
+        if found:
+            return found
         if asleep:
             raise DeviceOffline(
                 8, "Receiver found, but the mouse is asleep or off. "
                    "Switch it on or move it, then try again. [" + " ".join(asleep) + "]")
         raise RuntimeError("Found a Logitech interface but no HID++ 2.0 mouse answered.")
+
+    @classmethod
+    def open(cls, prefer: str | None = None) -> "Mouse":
+        """Open one mouse: the one named `prefer` if it is there, else the first."""
+        mice = cls.open_all()
+        pick = mice[0]
+        if prefer:
+            for m in mice:
+                try:
+                    if m.name() == prefer:
+                        pick = m
+                        break
+                except (HidppError, NoReply):
+                    pass
+        for m in mice:
+            if m is not pick and m.t is not pick.t:
+                m.t.close()
+        return pick
 
     def close(self):
         self.t.close()
