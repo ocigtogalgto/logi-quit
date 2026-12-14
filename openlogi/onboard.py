@@ -18,6 +18,9 @@ from .hidpp import HidppError
 
 F_ONBOARD = 0x8100
 
+# byte holding the stage used at power-on (0-based); format 8 confirmed by DpiTest
+DEFAULT_STAGE_BYTE = {f: 1 for f in range(1, 6)}
+
 # profile format -> (buttons offset, G-shift buttons offset)
 LAYOUTS = {8: (48, 112)}
 for _f in range(1, 6):
@@ -44,6 +47,21 @@ def with_crc(sector: bytes) -> bytes:
     return body + crc16(body).to_bytes(2, "big")
 
 # ------------------------------------------------------ button codes -------
+
+# 0x90 records: built-in mouse functions (numbering as in Solaar)
+FUNCTIONS = {"wheel tilt left": 0x01, "wheel tilt right": 0x02, "dpi up": 0x03,
+             "dpi down": 0x04, "dpi cycle": 0x05, "default dpi": 0x06,
+             "sniper (dpi shift)": 0x07, "next profile": 0x08, "previous profile": 0x09,
+             "cycle profile": 0x0A, "g-shift": 0x0B, "battery status": 0x0C,
+             "scroll down": 0x10, "scroll up": 0x11}
+FUNCTION_NAMES = {v: k for k, v in FUNCTIONS.items()}
+BUTTON_NAMES = {"left": "left click", "right": "right click", "middle": "middle click",
+                "back": "back button", "forward": "forward button",
+                "wheel tilt left": "wheel tilt left", "wheel tilt right": "wheel tilt right",
+                "dpi up": "dpi up button", "dpi down": "dpi down button",
+                "dpi cycle": "dpi button", "sniper (dpi shift)": "sniper button",
+                "cycle profile": "profile button", "next profile": "profile button",
+                "g-shift": "g-shift button"}
 
 MOUSE_BUTTONS = {"left": 0x01, "right": 0x02, "middle": 0x04, "back": 0x08, "forward": 0x10}
 MEDIA = {
@@ -112,6 +130,8 @@ def encode(action: dict) -> bytes:
         return bytes([0x80, 0x03, code >> 8, code & 0xFF])
     if t == "disabled":
         return bytes([0x80, 0x00, 0xFF, 0xFF])
+    if t == "function":
+        return bytes([0x90, FUNCTIONS[action["function"]], 0x00, 0x00])
     raise ValueError(f"unknown action type {t}")
 
 
@@ -131,6 +151,8 @@ def decode(rec: bytes) -> dict:
                     return {"type": "media", "key": name}
         elif kind == 0x00:
             return {"type": "disabled"}
+    if rec[0] == 0x90 and rec[1] in FUNCTION_NAMES:
+        return {"type": "function", "function": FUNCTION_NAMES[rec[1]]}
     return {"type": "other", "raw": rec.hex()}
 
 
@@ -145,6 +167,8 @@ def describe(action: dict) -> str:
         return MEDIA_LABELS[action["key"]]
     if t == "disabled":
         return "Disabled"
+    if t == "function":
+        return action["function"]
     return f"Other ({action.get('raw', '?')})"
 
 # ------------------------------------------------------------ memory -------
@@ -267,13 +291,39 @@ class Onboard:
         self.reload(sector)
         return sector
 
+    def button_names(self) -> list[str]:
+        """Name each button after what it does in the factory profile."""
+        off, _ = self.layout
+        names = []
+        try:
+            rom = self.read_sector(0x0101)
+        except HidppError:
+            rom = b""
+        for i in range(self.button_count):
+            rec = rom[off + 4 * i: off + 4 * i + 4] if len(rom) >= off + 4 * i + 4 else b""
+            a = decode(rec) if rec else {"type": "other"}
+            key = a.get("button") or a.get("function")
+            names.append(BUTTON_NAMES.get(key, f"button {i + 1}"))
+        return names
+
     def rate_index(self, sector: int | None = None) -> int:
         return self.read_sector(sector or self.active_sector())[0]
 
-    def set_rate_index(self, idx: int, backup_dir: Path | None = None,
-                       log=lambda *_: None) -> int:
-        if not 0 <= idx <= 6:
-            raise ValueError("rate index must be 0-6")
+    # polling rate byte: format 8 stores an index (0=125 .. 6=8000 Hz, measured on the
+    # PRO X2 SUPERSTRIKE); older formats store the interval in ms (1 = 1000 Hz)
+    def rate_hz(self, byte: int) -> int | None:
+        if self.profile_format >= 6:
+            return {0: 125, 1: 250, 2: 500, 3: 1000, 4: 2000, 5: 4000, 6: 8000}.get(byte)
+        return 1000 // byte if 1 <= byte <= 8 else None
+
+    def rate_byte(self, hz: int) -> int:
+        if self.profile_format >= 6:
+            return {125: 0, 250: 1, 500: 2, 1000: 3, 2000: 4, 4000: 5, 8000: 6}[hz]
+        return max(1, min(8, round(1000 / hz)))
+
+    def patch_profile(self, mutate, backup_dir: Path | None = None, log=lambda *_: None,
+                      tag: str = "edit") -> int:
+        """Read the active profile, let mutate(bytearray) change it, write it back safely."""
         off, _ = self.layout
         sector = self.active_sector()
         if not 1 <= sector < min(self.sector_count, 0x100):
@@ -281,30 +331,83 @@ class Onboard:
         old = self.read_sector(sector)
         if len(old) != self.sector_size or not crc_ok(old):
             raise HidppError(3, "current profile checksum is wrong; not touching it")
-        if old[0] > 6:
-            raise HidppError(3, f"unexpected rate byte {old[0]:#x}; nothing written")
         for i in range(self.button_count):
             rec = old[off + 4 * i: off + 4 * i + 4]
             if rec[0] >> 4 not in (0x8, 0x9) and rec != b"\xff\xff\xff\xff":
                 raise HidppError(3, "layout not recognised, nothing written")
-        if backup_dir:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            name = f"profile-{sector:04X}-{time.strftime('%Y%m%d-%H%M%S')}-rate.json"
-            (backup_dir / name).write_text(json.dumps({
-                "sector": sector, "info": self.raw_info.hex(), "data": old.hex()}), "utf-8")
-            log(f"backup saved: {name}")
         new = bytearray(old)
-        new[0] = idx
+        mutate(new)
         new = with_crc(bytes(new))
         if new == old:
             self.reload(sector)
             return sector
+        if backup_dir:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            name = f"profile-{sector:04X}-{time.strftime('%Y%m%d-%H%M%S')}-{tag}.json"
+            (backup_dir / name).write_text(json.dumps({
+                "sector": sector, "info": self.raw_info.hex(), "data": old.hex()}), "utf-8")
+            log(f"backup saved: {name}")
         self._write_raw(sector, new)
         if self.read_sector(sector) != new:
             self._write_raw(sector, old)
             raise HidppError(4, "write did not verify; original profile restored")
         self.reload(sector)
         return sector
+
+    def set_rate_index(self, idx: int, backup_dir: Path | None = None,
+                       log=lambda *_: None) -> int:
+        if not 0 <= idx <= 6:
+            raise ValueError("rate index must be 0-6")
+
+        def m(b):
+            if b[0] > 8:
+                raise HidppError(3, f"unexpected rate byte {b[0]:#x}; nothing written")
+            b[0] = idx
+        return self.patch_profile(m, backup_dir, log, "rate")
+
+    def set_rate_hz(self, hz: int, backup_dir: Path | None = None, log=lambda *_: None) -> int:
+        byte = self.rate_byte(hz)
+
+        def m(b):
+            if b[0] > 8:
+                raise HidppError(3, f"unexpected rate byte {b[0]:#x}; nothing written")
+            b[0] = byte
+        return self.patch_profile(m, backup_dir, log, "rate")
+
+    # DPI stages: format 8 = 5 x (X le16, Y le16, LOD) at offset 4;
+    # formats 1-5 = 5 x le16 at offset 3
+    def read_stages(self, sector: int | None = None) -> list[dict]:
+        d = self.read_sector(sector or self.active_sector())
+        out = []
+        for i in range(5):
+            if self.profile_format >= 6:
+                o = 4 + 5 * i
+                x = d[o] | (d[o + 1] << 8)
+                out.append({"dpi": x, "lod": d[o + 4]})
+            else:
+                o = 3 + 2 * i
+                x = d[o] | (d[o + 1] << 8)
+                out.append({"dpi": 0 if x == 0xFFFF else x, "lod": None})
+        return out
+
+    def set_stages(self, dpis: list[int], lod: int | None = None, default: int | None = None,
+                   backup_dir: Path | None = None, log=lambda *_: None) -> int:
+        dpis = [int(x) for x in dpis][:5]
+
+        def m(b):
+            for i in range(5):
+                v = dpis[i] if i < len(dpis) else 0
+                if self.profile_format >= 6:
+                    o = 4 + 5 * i
+                    b[o:o + 4] = bytes([v & 0xFF, v >> 8, v & 0xFF, v >> 8])
+                    if lod is not None:
+                        b[o + 4] = lod
+                else:
+                    o = 3 + 2 * i
+                    b[o:o + 2] = (bytes([v & 0xFF, v >> 8]) if v else b"\xff\xff")
+            if default is not None and default < len(dpis):
+                b[DEFAULT_STAGE_BYTE.get(self.profile_format, 1)] = default
+        return self.patch_profile(m, backup_dir, log, "dpi")
 
     def restore(self, backup_file: Path):
         d = json.loads(Path(backup_file).read_text("utf-8"))

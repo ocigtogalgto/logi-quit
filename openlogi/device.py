@@ -18,6 +18,8 @@ F_EXT_DPI = 0x2202
 F_REPORT_RATE = 0x8060
 F_EXT_REPORT_RATE = 0x8061
 F_ONBOARD_PROFILES = 0x8100
+F_ANALOG_BUTTONS = 0x1B0C
+LOD_NAMES = {0: "low", 1: "medium", 2: "high"}
 
 FEATURE_NAMES = {
     0x0000: "Root", 0x0001: "Feature set", 0x0003: "Firmware info",
@@ -233,6 +235,74 @@ class Mouse:
             self.h.call(F_ADJUSTABLE_DPI, 3, bytes([0, hi, lo]))
         return dpi
 
+    # -- lift-off distance (0x2202 only) ----------------------------------
+    def lod_supported(self) -> bool:
+        if not self.h.has(F_EXT_DPI):
+            return False
+        return bool(self.h.call(F_EXT_DPI, 1, bytes([0]))[2] & 0x02)
+
+    def get_lod(self) -> int | None:
+        if not self.lod_supported():
+            return None
+        return self._ext_dpi_params()[9]
+
+    def set_lod(self, lod: int) -> int:
+        if lod not in LOD_NAMES or not self.lod_supported():
+            raise HidppError(9, "lift-off distance can't be changed on this device")
+        from .onboard import Onboard
+        ob = None
+        if self.h.has(F_ONBOARD_PROFILES):
+            try:
+                ob = Onboard(self.h)
+                if ob.profile_format < 6:
+                    ob = None
+            except HidppError:
+                ob = None
+        if ob:
+            import os
+            from pathlib import Path
+            backup = Path(os.environ.get("APPDATA", ".")) / "OpenLogi" / "backups"
+
+            def m(b):
+                for i in range(5):
+                    b[4 + 5 * i + 4] = lod
+            ob.patch_profile(m, backup, tag="lod")
+        else:
+            cur = self._ext_dpi_params()
+            self.h.call(F_EXT_DPI, 6, bytes([0, cur[1], cur[2], cur[5], cur[6], lod]))
+        now = self.get_lod()
+        if now != lod:
+            raise HidppError(5, f"wrote lift-off {LOD_NAMES[lod]} but the mouse reports "
+                                f"{LOD_NAMES.get(now, now)}")
+        return lod
+
+    # -- HITS: analog buttons with actuation / rapid trigger / haptics (0x1B0C) --
+    def has_hits(self) -> bool:
+        return self.h.has(F_ANALOG_BUTTONS)
+
+    def hits_caps(self) -> dict:
+        r = self.h.call(F_ANALOG_BUTTONS, 0)
+        return {"buttons": min(r[1], 2) or 2, "actuation": (r[2] >> 2) or 10,
+                "rapid": (r[3] >> 2) or 5, "haptics": (r[4] >> 2) or 5}
+
+    def get_hits(self, button: int) -> dict:
+        r = self.h.call(F_ANALOG_BUTTONS, 2, bytes([button]))
+        return {"actuation": r[1] >> 2, "rapid": r[2] >> 2, "haptics": r[3] >> 2}
+
+    def set_hits(self, button: int, actuation: int, rapid: int, haptics: int) -> dict:
+        caps = self.hits_caps()
+        if not (1 <= actuation <= caps["actuation"] and 1 <= rapid <= caps["rapid"]
+                and 0 <= haptics <= caps["haptics"]):
+            raise ValueError("value out of range")
+        cur = self.h.call(F_ANALOG_BUTTONS, 2, bytes([button]))
+        self.h.call(F_ANALOG_BUTTONS, 1, bytes([button, actuation << 2,
+                                                (rapid << 2) | (cur[2] & 0x01), haptics << 2]))
+        now = self.get_hits(button)
+        want = {"actuation": actuation, "rapid": rapid, "haptics": haptics}
+        if now != want:
+            raise HidppError(5, f"mouse reports {now} after writing {want}")
+        return now
+
     # -- polling rate ------------------------------------------------------
     def report_rates(self) -> list[int]:
         """Supported polling rates in Hz, ascending."""
@@ -260,12 +330,12 @@ class Mouse:
             from .onboard import Onboard
             ob = Onboard(self.h)
             ob.layout
-            idx = ob.rate_index()
+            hz = ob.rate_hz(ob.rate_index())
         except DeviceOffline:
             raise
         except (HidppError, NoReply):
             return None
-        return (ob, idx) if idx in EXT_RATES_HZ else None
+        return (ob, hz) if hz else None
 
     def rate_is_saved_on_mouse(self) -> bool:
         return self._profile_rate() is not None
@@ -273,7 +343,7 @@ class Mouse:
     def get_report_rate(self) -> int | None:
         pr = self._profile_rate()
         if pr:
-            return EXT_RATES_HZ[pr[1]]
+            return pr[1]
         if self.h.has(F_EXT_REPORT_RATE):
             return EXT_RATES_HZ.get(self.h.call(F_EXT_REPORT_RATE, 2)[0])
         if self.h.has(F_REPORT_RATE):
@@ -291,9 +361,8 @@ class Mouse:
             import os
             from pathlib import Path
             ob, _ = pr
-            idx = {v: k for k, v in EXT_RATES_HZ.items()}[hz]
             backup = Path(os.environ.get("APPDATA", ".")) / "OpenLogi" / "backups"
-            ob.set_rate_index(idx, backup)
+            ob.set_rate_hz(hz, backup)
             now = self.get_report_rate()
             if now != hz:
                 raise HidppError(5, f"wrote {hz} Hz but the profile reads back {now} Hz")

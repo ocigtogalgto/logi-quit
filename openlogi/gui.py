@@ -7,9 +7,9 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import __version__, config
-from .device import MODE_HOST, MODE_ONBOARD, Mouse
+from .device import LOD_NAMES, MODE_HOST, MODE_ONBOARD, Mouse
 from .hidpp import DeviceOffline, HidppError, NoReply
-from .onboard import MEDIA_LABELS, Onboard, describe, parse_keys
+from .onboard import FUNCTIONS, MEDIA_LABELS, Onboard, describe, parse_keys
 
 
 def lc(text) -> str:
@@ -25,9 +25,11 @@ BUTTON_CHOICES = {
     "middle click": {"type": "mouse", "button": "middle"},
     KEY_CHOICE: {"type": "keys"},
     **{lc(label): {"type": "media", "key": k} for k, label in MEDIA_LABELS.items()},
+    **{f: {"type": "function", "function": f} for f in FUNCTIONS},
     "disabled": {"type": "disabled"},
 }
-SIDE_BUTTONS = ((4, "forward button"), (3, "back button"))
+LOD_BY_NAME = {v: k for k, v in LOD_NAMES.items()}
+HITS_FIELDS = (("actuation", "actuation", 1), ("rapid", "rapid trigger", 1), ("haptics", "haptics", 0))
 
 BACKUP_DIR = config.config_path().parent / "backups"
 
@@ -88,19 +90,29 @@ class Worker(threading.Thread):
             "name": m.name(), "link": m.link, "iface": m.iface_name,
             "firmware": m.firmware(), "dpi_min": caps.min, "dpi_max": caps.max,
             "dpi_step": caps.step, "rates": m.report_rates(),
-            "has_onboard": m.has_onboard(),
+            "has_onboard": m.has_onboard(), "lod": m.lod_supported(),
+            "hits": m.hits_caps() if m.has_hits() else None,
         })
         self._read_buttons()
+        self._read_hits()
         self._refresh()
+
+    def _read_hits(self):
+        m = self.mouse
+        if not m.has_hits():
+            return
+        caps = m.hits_caps()
+        self.post("hits", [m.get_hits(b) for b in range(caps["buttons"])])
 
     def _read_buttons(self):
         try:
             ob = Onboard(self.mouse.h)
-            self.post("buttons", {"buttons": ob.read_buttons(), "error": None})
+            self.post("buttons", {"buttons": ob.read_buttons(), "names": ob.button_names(),
+                                  "error": None})
         except (HidppError, NoReply) as e:
             if isinstance(e, DeviceOffline):
                 raise
-            self.post("buttons", {"buttons": None, "error": str(e)})
+            self.post("buttons", {"buttons": None, "names": None, "error": str(e)})
 
     def _poll(self):
         if self.mouse is None:
@@ -115,7 +127,8 @@ class Worker(threading.Thread):
         b = m.battery()
         data = {"battery": (b.percent, b.status) if b else None, "connected": True}
         if not light:
-            data.update(dpi=m.get_dpi(), rate=m.get_report_rate(), mode=m.get_mode())
+            data.update(dpi=m.get_dpi(), rate=m.get_report_rate(), mode=m.get_mode(),
+                        lod=m.get_lod())
         self.post("state", data)
 
     def _apply_saved(self):
@@ -184,6 +197,62 @@ class Worker(threading.Thread):
         self._refresh()
         self.post("toast", "saved to the mouse's onboard memory")
 
+    def job_save_stages(self, stages, active):
+        if not self.mouse:
+            return
+        m = self.mouse
+        caps = m.dpi_caps()
+        stages = [caps.snap(x) for x in stages if x > 0]
+        if not stages:
+            self.post("toast", "no dpi stages to save")
+            return
+        self.post("toast", "saving dpi stages... don't unplug it")
+        try:
+            ob = Onboard(m.h)
+            if ob.profile_format >= 6:
+                order = [stages[active]] + [x for i, x in enumerate(stages) if i != active]
+                ob.set_stages(order, backup_dir=BACKUP_DIR)
+            else:
+                ob.set_stages(stages, default=active, backup_dir=BACKUP_DIR)
+        except (HidppError, ValueError) as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("toast", f"not saved: {e}")
+            return
+        self.cfg["software_mode"] = False
+        config.save(self.cfg)
+        self._refresh()
+        self.post("toast", f"dpi stages saved to the mouse, starts at {stages[active]} dpi")
+
+    def job_set_lod(self, lod):
+        if not self.mouse:
+            return
+        try:
+            self.mouse.set_lod(lod)
+        except HidppError as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("toast", f"lift-off not changed: {e}")
+            self._refresh()
+            return
+        self._refresh()
+        self.post("toast", f"lift-off distance set to {LOD_NAMES[lod]}")
+
+    def job_save_hits(self, values):
+        if not self.mouse:
+            return
+        try:
+            for b, v in enumerate(values):
+                self.mouse.set_hits(b, v["actuation"], v["rapid"], v["haptics"])
+        except (HidppError, ValueError) as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("toast", f"hits not saved: {e}")
+            self._read_hits()
+            return
+        self._read_hits()
+        self.post("toast", "hits settings saved to the mouse")
+
     def job_save_cfg(self, cfg):
         self.cfg.update(cfg)
         config.save(self.cfg)
@@ -242,6 +311,8 @@ class App:
         st.map("TCombobox", fieldbackground=[("readonly", BLACK)],
                foreground=[("readonly", WHITE)], background=[("readonly", BLACK)],
                selectbackground=[("readonly", BLACK)], selectforeground=[("readonly", WHITE)])
+        st.configure("TSpinbox", fieldbackground=BLACK, background=BLACK, foreground=WHITE,
+                     arrowcolor=WHITE, bordercolor=WHITE)
         r.option_add("*TCombobox*Listbox.background", BLACK)
         r.option_add("*TCombobox*Listbox.foreground", WHITE)
         r.option_add("*TCombobox*Listbox.selectBackground", WHITE)
@@ -292,22 +363,47 @@ class App:
             b.pack(fill="x", pady=(4, 0))
             self.stage_btns.append(b)
         self._paint_stages()
+        drow = ttk.Frame(p, style="Panel.TFrame")
+        drow.pack(fill="x", pady=(8, 0))
+        ttk.Button(drow, text="save stages to mouse", command=self._save_stages).pack(side="left")
+        self.lod_frame = ttk.Frame(drow, style="Panel.TFrame")
+        ttk.Label(self.lod_frame, text="lift-off distance", style="Panel.TLabel"
+                  ).pack(side="left", padx=(16, 6))
+        self.lod_var = tk.StringVar()
+        lcb = ttk.Combobox(self.lod_frame, textvariable=self.lod_var, state="readonly",
+                           values=list(LOD_BY_NAME), width=8)
+        lcb.pack(side="left")
+        lcb.bind("<<ComboboxSelected>>",
+                 lambda _e: self._send(self.worker.job_set_lod, LOD_BY_NAME[self.lod_var.get()]))
 
-        p = self._panel(body, "side buttons")
+        p = self._panel(body, "hits")
+        self.hits_panel = p
+        grid = ttk.Frame(p, style="Panel.TFrame")
+        grid.pack(fill="x")
+        for c, (_k, label, _lo) in enumerate(HITS_FIELDS):
+            ttk.Label(grid, text=label, style="Panel.TLabel").grid(row=0, column=c + 1, padx=6)
+        self.hits_vars = []
+        for b, name in enumerate(("left click", "right click")):
+            ttk.Label(grid, text=name, width=12, style="Panel.TLabel").grid(row=b + 1, column=0,
+                                                                             sticky="w")
+            vs = {}
+            for c, (k, _label, lo) in enumerate(HITS_FIELDS):
+                v = tk.StringVar(value="-")
+                sp = ttk.Spinbox(grid, from_=lo, to=10, textvariable=v, width=5,
+                                 state="readonly", justify="center")
+                sp.grid(row=b + 1, column=c + 1, padx=6, pady=2)
+                vs[k] = (v, sp)
+            self.hits_vars.append(vs)
+        hrow = ttk.Frame(p, style="Panel.TFrame")
+        hrow.pack(fill="x", pady=(8, 0))
+        ttk.Button(hrow, text="save to mouse", command=self._save_hits).pack(side="left")
+        ttk.Label(hrow, text="actuation 1 = shallowest, rapid trigger 1 = most sensitive, "
+                  "haptics 0 = off", style="Panel.TLabel").pack(side="left", padx=10)
+
+        p = self._panel(body, "buttons")
+        self.btn_box = ttk.Frame(p, style="Panel.TFrame")
+        self.btn_box.pack(fill="x")
         self.btn_rows = []
-        for idx, label in SIDE_BUTTONS:
-            row = ttk.Frame(p, style="Panel.TFrame")
-            row.pack(fill="x", pady=2)
-            ttk.Label(row, text=label, width=15, style="Panel.TLabel").pack(side="left")
-            choice = tk.StringVar()
-            keys = tk.StringVar()
-            cb = ttk.Combobox(row, textvariable=choice, values=list(BUTTON_CHOICES),
-                              state="readonly", width=20)
-            cb.pack(side="left")
-            ent = ttk.Entry(row, textvariable=keys, width=16)
-            ent.pack(side="left", padx=(8, 0))
-            cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_key_entries())
-            self.btn_rows.append((idx, choice, keys, ent))
         brow = ttk.Frame(p, style="Panel.TFrame")
         brow.pack(fill="x", pady=(8, 0))
         self.flash_btn = ttk.Button(brow, text="save to mouse", command=self._flash_buttons)
@@ -322,6 +418,8 @@ class App:
         self.rate_frame.pack(fill="x")
 
         p = self._panel(body, "mode")
+        self.mode_panel = p
+        self.hits_panel.pack_forget()
         ttk.Radiobutton(p, text="onboard memory", variable=self.mode_var, value=MODE_ONBOARD,
                         command=lambda: self._send(self.worker.job_set_mode, MODE_ONBOARD)
                         ).pack(anchor="w")
@@ -412,26 +510,71 @@ class App:
         self._send(self.worker.job_flash_buttons, changes)
 
     def _on_buttons(self, d):
+        for w in self.btn_box.winfo_children():
+            w.destroy()
+        self.btn_rows = []
         if d["buttons"] is None:
             self.flash_btn.state(["disabled"])
             self.btn_note.configure(text=lc(f"not available: {d['error']}"))
             return
         self.flash_btn.state(["!disabled"])
         self.btn_note.configure(text="")
-        for idx, choice, keys, _ent in self.btn_rows:
-            if idx >= len(d["buttons"]):
-                continue
+        names = d["names"] or [f"button {i + 1}" for i in range(len(d["buttons"]))]
+        order = sorted(range(3, len(d["buttons"])),
+                       key=lambda i: ({"forward button": 0, "back button": 1}.get(names[i], 2), i))
+        for idx in order:
+            row = ttk.Frame(self.btn_box, style="Panel.TFrame")
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=names[idx], width=16, style="Panel.TLabel").pack(side="left")
+            choice = tk.StringVar()
+            keys = tk.StringVar()
+            cb = ttk.Combobox(row, textvariable=choice, values=list(BUTTON_CHOICES),
+                              state="readonly", width=20)
+            cb.pack(side="left")
+            ent = ttk.Entry(row, textvariable=keys, width=16)
+            ent.pack(side="left", padx=(8, 0))
+            cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_key_entries())
             a = d["buttons"][idx]
             if a["type"] == "keys":
                 choice.set(KEY_CHOICE)
                 keys.set(lc(a["keys"]))
             else:
-                label = lc(describe(a))
-                if label not in BUTTON_CHOICES:
-                    label = "back (default)" if idx == 3 else "forward (default)"
-                choice.set(label)
-                keys.set("")
+                choice.set(lc(describe(a)))
+            self.btn_rows.append((idx, choice, keys, ent))
         self._sync_key_entries()
+
+    def _on_hits(self, values):
+        for vs, v in zip(self.hits_vars, values):
+            for k, (var, _sp) in vs.items():
+                var.set(str(v[k]))
+
+    def _save_hits(self):
+        out = []
+        try:
+            for vs in self.hits_vars:
+                out.append({k: int(var.get()) for k, (var, _sp) in vs.items()})
+        except ValueError:
+            self._toast("hits values not loaded yet")
+            return
+        self._send(self.worker.job_save_hits, out)
+
+    def _save_stages(self):
+        stages = []
+        for v in self.stage_vars:
+            try:
+                stages.append(int(v.get()))
+            except ValueError:
+                self._toast("dpi stages must be numbers")
+                return
+        self._save_cfg()
+        self.mode_var.set(MODE_ONBOARD)
+        self._send(self.worker.job_save_stages, stages, self.active_stage)
+
+    def _show(self, panel, on):
+        if on:
+            panel.pack(fill="x", pady=4, before=self.mode_panel)
+        else:
+            panel.pack_forget()
 
     def _save_cfg(self):
         stages = []
@@ -465,6 +608,15 @@ class App:
                   d["firmware"][0] if d["firmware"] else "")
         self.sub_lbl.configure(text=lc(f"{link}   {fw}   dpi {d['dpi_min']}-{d['dpi_max']}"))
         self._build_rates(d["rates"])
+        self._show(self.hits_panel, bool(d["hits"]))
+        if d["hits"]:
+            for vs in self.hits_vars:
+                for k, (_var, sp) in vs.items():
+                    sp.configure(to=d["hits"][k])
+        if d["lod"]:
+            self.lod_frame.pack(side="left")
+        else:
+            self.lod_frame.pack_forget()
         self._toast("connected")
 
     def _on_state(self, s):
@@ -486,6 +638,8 @@ class App:
                         self.active_stage = i
                         self._paint_stages()
                         break
+        if s.get("lod") in LOD_NAMES:
+            self.lod_var.set(LOD_NAMES[s["lod"]])
         if s.get("rate"):
             self.rate_var.set(s["rate"])
         if s.get("mode") in (MODE_HOST, MODE_ONBOARD):

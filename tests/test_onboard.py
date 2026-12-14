@@ -128,6 +128,33 @@ class OnboardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ob.set_rate_index(7)
 
+    def test_save_stages_format8(self):
+        self.ob.set_stages([800, 400, 1600])
+        st = self.ob.read_stages()
+        self.assertEqual([x["dpi"] for x in st], [800, 400, 1600, 0, 0])
+        self.assertTrue(all(x["lod"] == 2 for x in st))
+        self.assertTrue(crc_ok(bytes(self.fake.mem[1])))
+        self.assertEqual(bytes(self.fake.mem[1])[48:68], bytes.fromhex(DUMP["0001"])[48:68])
+
+    def test_rate_bytes(self):
+        self.assertEqual(self.ob.rate_hz(6), 8000)
+        self.assertEqual(self.ob.rate_byte(1000), 3)
+        self.ob.profile_format = 5
+        self.assertEqual(self.ob.rate_hz(1), 1000)
+        self.assertEqual(self.ob.rate_byte(500), 2)
+
+    def test_function_buttons(self):
+        from openlogi.onboard import decode, encode
+        rec = bytes.fromhex("90070000")
+        a = decode(rec)
+        self.assertEqual(a, {"type": "function", "function": "sniper (dpi shift)"})
+        self.assertEqual(encode(a), rec)
+        self.assertEqual(describe(decode(bytes.fromhex("90030000"))), "dpi up")
+
+    def test_button_names(self):
+        names = self.ob.button_names()
+        self.assertEqual(len(names), 5)
+
     def test_restore_to_default(self):
         self.ob.set_buttons({3: {"type": "mouse", "button": "back"},
                              4: {"type": "mouse", "button": "forward"}})
