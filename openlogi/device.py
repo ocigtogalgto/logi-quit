@@ -1,0 +1,305 @@
+"""High-level control of a Logitech G mouse (built for the PRO X SUPERLIGHT 2)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .hidpp import (DeviceOffline, Hidpp20, HidppError, HidTransport, NoReply,
+                    find_hidpp_interfaces)
+
+# HID++ 2.0 feature ids
+F_ROOT = 0x0000
+F_FEATURE_SET = 0x0001
+F_FW_VERSION = 0x0003
+F_NAME = 0x0005
+F_BATTERY_STATUS = 0x1000
+F_UNIFIED_BATTERY = 0x1004
+F_ADJUSTABLE_DPI = 0x2201
+F_EXT_DPI = 0x2202
+F_REPORT_RATE = 0x8060
+F_EXT_REPORT_RATE = 0x8061
+F_ONBOARD_PROFILES = 0x8100
+
+FEATURE_NAMES = {
+    0x0000: "Root", 0x0001: "Feature set", 0x0003: "Firmware info",
+    0x0005: "Device name", 0x0007: "Friendly name", 0x0020: "Config change",
+    0x1000: "Battery status", 0x1001: "Battery voltage", 0x1004: "Unified battery",
+    0x1D4B: "Wireless status", 0x1B04: "Reprogrammable controls v4",
+    0x18A1: "LED sw control", 0x1802: "Device reset", 0x1803: "GPIO",
+    0x1805: "OOB state", 0x1806: "Config device props", 0x1811: "?",
+    0x2201: "Adjustable DPI", 0x2202: "Extended DPI", 0x8060: "Report rate",
+    0x8061: "Extended report rate", 0x8100: "Onboard profiles",
+    0x8110: "Mouse button spy", 0x8090: "Mode status",
+}
+
+# 0x8061 rate index -> Hz
+EXT_RATES_HZ = {0: 125, 1: 250, 2: 500, 3: 1000, 4: 2000, 5: 4000, 6: 8000}
+
+CHARGING = {0: "discharging", 1: "charging", 2: "charging (slow)",
+            3: "fully charged", 4: "charging error"}
+
+# Models that list 0x8061 but ignore it (rate is set inside the onboard profile).
+RATE_IGNORED_MODELS = ("SUPERSTRIKE",)
+
+MODE_ONBOARD = 1
+MODE_HOST = 2
+
+
+@dataclass
+class Battery:
+    percent: int | None
+    status: str
+    charging: bool
+
+
+@dataclass
+class DpiCaps:
+    min: int
+    max: int
+    step: int          # 0 when only discrete values are allowed
+    values: list[int]  # every allowed value
+
+    def snap(self, dpi: int) -> int:
+        dpi = max(self.min, min(self.max, int(dpi)))
+        return min(self.values, key=lambda v: abs(v - dpi))
+
+
+def parse_dpi_list(words: list[int]) -> DpiCaps:
+    """Decode a 0x2201 DPI list: plain values, or 0xE000|step markers meaning
+    'every <step> from the previous value up to the next value'."""
+    values: list[int] = []
+    step = 0
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == 0:
+            break
+        if w >> 13 == 0b111:
+            step = w & 0x1FFF
+            end = words[i + 1]
+            values.extend(range(values[-1] + step, end + 1, step))
+            i += 2
+            continue
+        values.append(w)
+        i += 1
+    values = sorted(set(values))
+    if not values:
+        raise HidppError(3, "empty DPI list")
+    return DpiCaps(values[0], values[-1], step, values)
+
+
+class Mouse:
+    def __init__(self, transport, devnum: int, link: str, iface_name: str):
+        self.t = transport
+        self.h = Hidpp20(transport, devnum)
+        self.devnum = devnum
+        self.link = link            # "wireless" | "wired"
+        self.iface_name = iface_name
+        self._dpi_caps: DpiCaps | None = None
+        self._rates: list[int] | None = None
+
+    # -- discovery ---------------------------------------------------------
+    @classmethod
+    def open(cls) -> "Mouse":
+        """Find and open the first reachable Logitech HID++ 2.0 mouse."""
+        ifaces = find_hidpp_interfaces()
+        if not ifaces:
+            raise RuntimeError(
+                "No Logitech receiver or wired mouse found. Plug in the "
+                "LIGHTSPEED receiver or the USB cable.")
+        asleep = []
+        for iface in ifaces:
+            try:
+                t = HidTransport(iface["path"], iface.get("paths", ()))
+            except OSError:
+                continue
+            nums = range(1, 7) if iface["kind"] == "receiver" else (0xFF,)
+            for n in nums:
+                m = cls(t, n, "wireless" if n != 0xFF else "wired", iface["name"])
+                try:
+                    major, _ = m.h.ping()
+                except DeviceOffline as e:
+                    asleep.append(f"#{n}:err{e.code}")
+                    continue
+                except HidppError as e:
+                    asleep.append(f"#{n}:hidpp-err{e.code}")
+                    continue
+                except NoReply:
+                    asleep.append(f"#{n}:no-reply")
+                    continue
+                if major >= 2:
+                    return m
+            t.close()
+        if asleep:
+            raise DeviceOffline(
+                8, "Receiver found, but the mouse is asleep or off. "
+                   "Switch it on or move it, then try again. [" + " ".join(asleep) + "]")
+        raise RuntimeError("Found a Logitech interface but no HID++ 2.0 mouse answered.")
+
+    def close(self):
+        self.t.close()
+
+    def alive(self) -> bool:
+        try:
+            self.h.ping()
+            return True
+        except (HidppError, NoReply, OSError):
+            return False
+
+    # -- info --------------------------------------------------------------
+    def name(self) -> str:
+        if not self.h.has(F_NAME):
+            return self.iface_name
+        length = self.h.call(F_NAME, 0)[0]
+        out = b""
+        while len(out) < length:
+            out += self.h.call(F_NAME, 1, bytes([len(out)]))
+        return out[:length].split(b"\x00")[0].decode("utf-8", "replace")
+
+    def firmware(self) -> list[str]:
+        if not self.h.has(F_FW_VERSION):
+            return []
+        count = self.h.call(F_FW_VERSION, 0)[0]
+        kinds = {0: "firmware", 1: "bootloader", 2: "hardware", 3: "radio"}
+        out = []
+        for i in range(count):
+            r = self.h.call(F_FW_VERSION, 1, bytes([i]))
+            prefix = r[1:4].decode("ascii", "replace").strip("\x00 ")
+            ver = f"{prefix} {r[4]:02X}.{r[5]:02X}.B{(r[6] << 8) | r[7]:04X}"
+            out.append(f"{kinds.get(r[0], 'entity')}: {ver.strip()}")
+        return out
+
+    def features(self) -> list[tuple[int, int, int]]:
+        return self.h.list_features()
+
+    # -- battery -----------------------------------------------------------
+    def battery(self) -> Battery | None:
+        if self.h.has(F_UNIFIED_BATTERY):
+            r = self.h.call(F_UNIFIED_BATTERY, 1)
+            pct, _level, chg, _ext = r[0], r[1], r[2], r[3]
+            return Battery(pct, CHARGING.get(chg, "unknown"), chg in (1, 2, 3))
+        if self.h.has(F_BATTERY_STATUS):
+            r = self.h.call(F_BATTERY_STATUS, 0)
+            status = {0: "discharging", 1: "charging", 2: "almost full",
+                      3: "fully charged", 4: "charging (slow)"}.get(r[2], "unknown")
+            return Battery(r[0] or None, status, r[2] in (1, 2, 3, 4))
+        return None
+
+    # -- DPI ---------------------------------------------------------------
+    # Older mice use Adjustable DPI (0x2201); newer ones (SUPERLIGHT 2 DEX,
+    # SUPERSTRIKE, recent firmware) use Extended Adjustable DPI (0x2202).
+    def _dpi_feature(self) -> int:
+        if self.h.has(F_EXT_DPI):
+            return F_EXT_DPI
+        if self.h.has(F_ADJUSTABLE_DPI):
+            return F_ADJUSTABLE_DPI
+        raise HidppError(9, "DPI can't be changed on this device")
+
+    def dpi_caps(self) -> DpiCaps:
+        if self._dpi_caps is None:
+            feat = self._dpi_feature()
+            # 0x2201: fn1(sensor, 0, page), reply skips 1 byte (sensor)
+            # 0x2202: fn2(sensor, direction=X, page), reply skips 3 bytes
+            fn, skip = (1, 1) if feat == F_ADJUSTABLE_DPI else (2, 3)
+            raw = b""
+            for page in range(16):
+                raw += self.h.call(feat, fn, bytes([0, 0, page]))[skip:]
+                words = [(raw[i] << 8) | raw[i + 1] for i in range(0, len(raw) - 1, 2)]
+                if 0 in words:
+                    break
+            self._dpi_caps = parse_dpi_list(words)
+        return self._dpi_caps
+
+    def _ext_dpi_params(self) -> bytes:
+        # [sensor, X(2), defaultX(2), Y(2), defaultY(2), LOD]
+        return self.h.call(F_EXT_DPI, 5, bytes([0]))
+
+    def get_dpi(self) -> int:
+        if self._dpi_feature() == F_EXT_DPI:
+            r = self._ext_dpi_params()
+        else:
+            r = self.h.call(F_ADJUSTABLE_DPI, 2, bytes([0]))
+        return (r[1] << 8) | r[2]
+
+    def set_dpi(self, dpi: int) -> int:
+        dpi = self.dpi_caps().snap(dpi)
+        hi, lo = dpi >> 8, dpi & 0xFF
+        if self._dpi_feature() == F_EXT_DPI:
+            cur = self._ext_dpi_params()
+            lod = cur[9] if len(cur) > 9 else 0
+            has_y = ((cur[5] << 8) | cur[6]) != 0
+            y = bytes([hi, lo]) if has_y else b"\x00\x00"
+            self.h.call(F_EXT_DPI, 6, bytes([0, hi, lo]) + y + bytes([lod]))
+        else:
+            self.h.call(F_ADJUSTABLE_DPI, 3, bytes([0, hi, lo]))
+        return dpi
+
+    # -- polling rate ------------------------------------------------------
+    def report_rates(self) -> list[int]:
+        """Supported polling rates in Hz, ascending."""
+        if self._rates is None:
+            name = self.name().upper()
+            if any(m in name for m in RATE_IGNORED_MODELS):
+                self._rates = []
+            elif self.h.has(F_EXT_REPORT_RATE):
+                r = self.h.call(F_EXT_REPORT_RATE, 1)
+                mask = (r[0] << 8) | r[1]
+                self._rates = [hz for i, hz in EXT_RATES_HZ.items() if mask & (1 << i)]
+            elif self.h.has(F_REPORT_RATE):
+                mask = self.h.call(F_REPORT_RATE, 0)[0]
+                self._rates = sorted(1000 // (i + 1) for i in range(8) if mask & (1 << i))
+            else:
+                self._rates = []
+        return self._rates
+
+    def get_report_rate(self) -> int | None:
+        if self.h.has(F_EXT_REPORT_RATE):
+            return EXT_RATES_HZ.get(self.h.call(F_EXT_REPORT_RATE, 2)[0])
+        if self.h.has(F_REPORT_RATE):
+            ms = self.h.call(F_REPORT_RATE, 1)[0]
+            return 1000 // ms if ms else None
+        return None
+
+    def set_report_rate(self, hz: int) -> int:
+        rates = self.report_rates()
+        if not rates:
+            raise HidppError(9, "polling rate can't be changed on this device")
+        hz = min(rates, key=lambda r: abs(r - hz))
+        if self.h.has(F_EXT_REPORT_RATE):
+            idx = {v: k for k, v in EXT_RATES_HZ.items()}[hz]
+            self.h.call(F_EXT_REPORT_RATE, 3, bytes([idx]))
+        else:
+            self.h.call(F_REPORT_RATE, 2, bytes([1000 // hz]))
+        now = self.get_report_rate()
+        if now != hz:
+            # Seen on the PRO X2 SUPERSTRIKE: the write is accepted but ignored.
+            raise HidppError(
+                5, f"the mouse accepted {hz} Hz but is still at {now} Hz; "
+                   "this model doesn't allow changing the polling rate this way yet")
+        return hz
+
+    # -- onboard memory vs software mode ----------------------------------
+    def has_onboard(self) -> bool:
+        return self.h.has(F_ONBOARD_PROFILES)
+
+    def get_mode(self) -> int | None:
+        if not self.has_onboard():
+            return None
+        return self.h.call(F_ONBOARD_PROFILES, 2)[0]
+
+    def set_mode(self, mode: int):
+        if self.has_onboard():
+            self.h.call(F_ONBOARD_PROFILES, 1, bytes([mode]))
+
+    def ensure_host_mode(self):
+        """Settings written by software only stick while onboard memory is off."""
+        if self.has_onboard() and self.get_mode() != MODE_HOST:
+            self.set_mode(MODE_HOST)
+
+    def apply(self, dpi: int | None = None, rate: int | None = None) -> dict:
+        self.ensure_host_mode()
+        out = {}
+        if dpi:
+            out["dpi"] = self.set_dpi(dpi)
+        if rate:
+            out["rate"] = self.set_report_rate(rate)
+        return out

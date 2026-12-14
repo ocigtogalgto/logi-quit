@@ -1,0 +1,507 @@
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+from . import __version__, config
+from .device import MODE_HOST, MODE_ONBOARD, Mouse
+from .hidpp import DeviceOffline, HidppError, NoReply
+from .onboard import MEDIA_LABELS, Onboard, describe, parse_keys
+
+
+def lc(text) -> str:
+    return str(text).lower()
+
+
+KEY_CHOICE = "key combo..."
+BUTTON_CHOICES = {
+    "forward (default)": {"type": "mouse", "button": "forward"},
+    "back (default)": {"type": "mouse", "button": "back"},
+    "left click": {"type": "mouse", "button": "left"},
+    "right click": {"type": "mouse", "button": "right"},
+    "middle click": {"type": "mouse", "button": "middle"},
+    KEY_CHOICE: {"type": "keys"},
+    **{lc(label): {"type": "media", "key": k} for k, label in MEDIA_LABELS.items()},
+    "disabled": {"type": "disabled"},
+}
+SIDE_BUTTONS = ((4, "forward button"), (3, "back button"))
+
+BACKUP_DIR = config.config_path().parent / "backups"
+
+BLACK = "#000000"
+WHITE = "#ffffff"
+FONT = "Segoe UI"
+POLL_SECONDS = 4
+
+
+class Worker(threading.Thread):
+    def __init__(self, post):
+        super().__init__(daemon=True)
+        self.post = post
+        self.jobs: queue.Queue = queue.Queue()
+        self.mouse: Mouse | None = None
+        self.cfg = config.load()
+        self.stop = False
+
+    def submit(self, fn, *a):
+        self.jobs.put((fn, a))
+
+    def run(self):
+        last_poll = 0.0
+        while not self.stop:
+            try:
+                fn, a = self.jobs.get(timeout=0.25)
+                self._safe(fn, *a)
+            except queue.Empty:
+                pass
+            if time.monotonic() - last_poll > POLL_SECONDS:
+                last_poll = time.monotonic()
+                self._safe(self._poll)
+
+    def _safe(self, fn, *a):
+        try:
+            fn(*a)
+        except DeviceOffline:
+            self._drop("mouse asleep or off - move it to wake it")
+        except (HidppError, NoReply, OSError) as e:
+            self._drop(f"lost contact with the mouse: {e}")
+        except RuntimeError as e:
+            self._drop(str(e))
+
+    def _drop(self, msg):
+        if self.mouse:
+            self.mouse.close()
+        self.mouse = None
+        self.post("status", {"connected": False, "message": msg})
+
+    def _connect(self):
+        self.mouse = Mouse.open()
+        m = self.mouse
+        if self.cfg["software_mode"] and self.cfg["reapply_on_reconnect"]:
+            self._apply_saved()
+        caps = m.dpi_caps()
+        self.post("device", {
+            "name": m.name(), "link": m.link, "iface": m.iface_name,
+            "firmware": m.firmware(), "dpi_min": caps.min, "dpi_max": caps.max,
+            "dpi_step": caps.step, "rates": m.report_rates(),
+            "has_onboard": m.has_onboard(),
+        })
+        self._read_buttons()
+        self._refresh()
+
+    def _read_buttons(self):
+        try:
+            ob = Onboard(self.mouse.h)
+            self.post("buttons", {"buttons": ob.read_buttons(), "error": None})
+        except (HidppError, NoReply) as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("buttons", {"buttons": None, "error": str(e)})
+
+    def _poll(self):
+        if self.mouse is None:
+            self._connect()
+        elif not self.mouse.alive():
+            self._drop("mouse went to sleep - move it to wake it")
+        else:
+            self._refresh(light=True)
+
+    def _refresh(self, light=False):
+        m = self.mouse
+        b = m.battery()
+        data = {"battery": (b.percent, b.status) if b else None, "connected": True}
+        if not light:
+            data.update(dpi=m.get_dpi(), rate=m.get_report_rate(), mode=m.get_mode())
+        self.post("state", data)
+
+    def _apply_saved(self):
+        stages = self.cfg["dpi_stages"]
+        rate = self.cfg["rate"] if self.mouse.report_rates() else None
+        self.mouse.apply(dpi=stages[self.cfg["active_stage"]], rate=rate)
+
+    def job_set_dpi(self, dpi):
+        if not self.mouse:
+            return
+        got = self.mouse.apply(dpi=dpi)["dpi"]
+        self.cfg["software_mode"] = True
+        config.save(self.cfg)
+        self.post("state", {"dpi": got, "mode": MODE_HOST, "connected": True,
+                            "toast": f"dpi set to {got}"})
+
+    def job_set_rate(self, hz):
+        if not self.mouse:
+            return
+        try:
+            got = self.mouse.apply(rate=hz)["rate"]
+        except HidppError as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("state", {"rate": self.mouse.get_report_rate(), "connected": True})
+            self.post("toast", f"polling rate not changed: {e}")
+            return
+        self.cfg["rate"] = got
+        self.cfg["software_mode"] = True
+        config.save(self.cfg)
+        self.post("state", {"rate": got, "mode": MODE_HOST, "connected": True,
+                            "toast": f"polling rate set to {got} hz"})
+
+    def job_set_mode(self, mode):
+        if not self.mouse:
+            return
+        self.mouse.set_mode(mode)
+        self.cfg["software_mode"] = mode == MODE_HOST
+        if mode == MODE_HOST:
+            self._apply_saved()
+        config.save(self.cfg)
+        self._refresh()
+        self.post("toast", "using onboard memory" if mode == MODE_ONBOARD
+                  else "software mode: open logi settings applied")
+
+    def job_flash_buttons(self, changes):
+        if not self.mouse:
+            return
+        self.post("toast", "saving to the mouse... don't unplug it")
+        try:
+            ob = Onboard(self.mouse.h)
+            ob.set_buttons(changes, BACKUP_DIR)
+        except (HidppError, ValueError) as e:
+            if isinstance(e, DeviceOffline):
+                raise
+            self.post("toast", f"not saved: {e}")
+            self._read_buttons()
+            return
+        self.cfg["software_mode"] = False
+        config.save(self.cfg)
+        self._read_buttons()
+        self._refresh()
+        self.post("toast", "saved to the mouse's onboard memory")
+
+    def job_save_cfg(self, cfg):
+        self.cfg.update(cfg)
+        config.save(self.cfg)
+
+
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.ui_q: queue.Queue = queue.Queue()
+        self.worker = Worker(lambda kind, data: self.ui_q.put((kind, data)))
+        self.cfg = self.worker.cfg
+        self.dev = None
+        self.rate_var = tk.IntVar(value=self.cfg["rate"])
+        self.mode_var = tk.IntVar(value=MODE_HOST if self.cfg["software_mode"] else MODE_ONBOARD)
+        self.reapply_var = tk.BooleanVar(value=self.cfg["reapply_on_reconnect"])
+        self.stage_vars = [tk.StringVar(value=str(v)) for v in self.cfg["dpi_stages"]]
+        self.active_stage = self.cfg["active_stage"]
+        self._build()
+        self.worker.start()
+        self.root.after(100, self._pump)
+        self.root.protocol("WM_DELETE_WINDOW", self._quit)
+
+    def _style(self):
+        r = self.root
+        st = ttk.Style(r)
+        st.theme_use("clam")
+        st.configure(".", background=BLACK, foreground=WHITE, fieldbackground=BLACK,
+                     bordercolor=WHITE, lightcolor=BLACK, darkcolor=BLACK,
+                     troughcolor=BLACK, selectbackground=WHITE, selectforeground=BLACK,
+                     insertcolor=WHITE, font=(FONT, 10))
+        st.configure("Panel.TFrame", background=BLACK)
+        st.configure("Panel.TLabel", background=BLACK, foreground=WHITE)
+        st.configure("Head.TLabel", background=BLACK, foreground=WHITE,
+                     font=(FONT + " Semibold", 11))
+        st.configure("Title.TLabel", background=BLACK, foreground=WHITE,
+                     font=(FONT + " Semibold", 16))
+        st.configure("Sub.TLabel", background=BLACK, foreground=WHITE)
+        for w in ("TRadiobutton", "TCheckbutton"):
+            st.configure(w, background=BLACK, foreground=WHITE,
+                         indicatorbackground=BLACK, indicatorforeground=WHITE,
+                         indicatorcolor=BLACK, upperbordercolor=WHITE, lowerbordercolor=WHITE)
+            st.map(w, background=[("active", BLACK)],
+                   indicatorcolor=[("selected", WHITE), ("!selected", BLACK)])
+        st.configure("TButton", background=WHITE, foreground=BLACK, borderwidth=0,
+                     padding=(12, 6), focuscolor=WHITE)
+        st.map("TButton", background=[("disabled", BLACK), ("active", WHITE)],
+               foreground=[("disabled", WHITE), ("active", BLACK)])
+        st.configure("TEntry", fieldbackground=BLACK, foreground=WHITE, bordercolor=WHITE)
+        st.map("TEntry", fieldbackground=[("disabled", BLACK)],
+               foreground=[("disabled", WHITE)])
+        st.configure("TCombobox", fieldbackground=BLACK, background=BLACK, foreground=WHITE,
+                     arrowcolor=WHITE, bordercolor=WHITE)
+        st.map("TCombobox", fieldbackground=[("readonly", BLACK)],
+               foreground=[("readonly", WHITE)], background=[("readonly", BLACK)],
+               selectbackground=[("readonly", BLACK)], selectforeground=[("readonly", WHITE)])
+        r.option_add("*TCombobox*Listbox.background", BLACK)
+        r.option_add("*TCombobox*Listbox.foreground", WHITE)
+        r.option_add("*TCombobox*Listbox.selectBackground", WHITE)
+        r.option_add("*TCombobox*Listbox.selectForeground", BLACK)
+
+    def _build(self):
+        r = self.root
+        r.title("open logi")
+        r.configure(bg=BLACK)
+        r.minsize(540, 560)
+        self._style()
+
+        top = ttk.Frame(r, padding=(18, 16, 18, 8))
+        top.pack(fill="x")
+        self.title_lbl = ttk.Label(top, text="looking for your mouse...", style="Title.TLabel")
+        self.title_lbl.pack(anchor="w")
+        self.sub_lbl = ttk.Label(top, text="", style="Sub.TLabel")
+        self.sub_lbl.pack(anchor="w")
+
+        body = ttk.Frame(r, padding=(18, 4, 18, 8))
+        body.pack(fill="both", expand=True)
+
+        p = self._panel(body, "battery")
+        row = ttk.Frame(p, style="Panel.TFrame")
+        row.pack(fill="x")
+        self.batt_canvas = tk.Canvas(row, width=180, height=18, bg=BLACK,
+                                     highlightthickness=0)
+        self.batt_canvas.pack(side="left")
+        self.batt_lbl = ttk.Label(row, text="-", style="Panel.TLabel")
+        self.batt_lbl.pack(side="left", padx=10)
+
+        p = self._panel(body, "dpi")
+        self.dpi_now = ttk.Label(p, text="current: -", style="Panel.TLabel")
+        self.dpi_now.pack(anchor="w")
+        stages = ttk.Frame(p, style="Panel.TFrame")
+        stages.pack(fill="x", pady=(8, 0))
+        self.stage_btns = []
+        for i, var in enumerate(self.stage_vars):
+            col = ttk.Frame(stages, style="Panel.TFrame")
+            col.pack(side="left", padx=(0, 8))
+            e = ttk.Entry(col, textvariable=var, width=7, justify="center")
+            e.pack()
+            e.bind("<Return>", lambda _e, i=i: self._use_stage(i))
+            b = tk.Button(col, text=f"stage {i + 1}", relief="flat", bd=1,
+                          highlightthickness=0, bg=BLACK, fg=WHITE,
+                          activebackground=WHITE, activeforeground=BLACK,
+                          padx=6, pady=2, command=lambda i=i: self._use_stage(i))
+            b.pack(fill="x", pady=(4, 0))
+            self.stage_btns.append(b)
+        self._paint_stages()
+
+        p = self._panel(body, "side buttons")
+        self.btn_rows = []
+        for idx, label in SIDE_BUTTONS:
+            row = ttk.Frame(p, style="Panel.TFrame")
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=15, style="Panel.TLabel").pack(side="left")
+            choice = tk.StringVar()
+            keys = tk.StringVar()
+            cb = ttk.Combobox(row, textvariable=choice, values=list(BUTTON_CHOICES),
+                              state="readonly", width=20)
+            cb.pack(side="left")
+            ent = ttk.Entry(row, textvariable=keys, width=16)
+            ent.pack(side="left", padx=(8, 0))
+            cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_key_entries())
+            self.btn_rows.append((idx, choice, keys, ent))
+        brow = ttk.Frame(p, style="Panel.TFrame")
+        brow.pack(fill="x", pady=(8, 0))
+        self.flash_btn = ttk.Button(brow, text="save to mouse", command=self._flash_buttons)
+        self.flash_btn.pack(side="left")
+        self.btn_note = ttk.Label(brow, text="", style="Panel.TLabel")
+        self.btn_note.pack(side="left", padx=10)
+        self._sync_key_entries()
+
+        p = self._panel(body, "polling rate")
+        self.rate_panel = p
+        self.rate_frame = ttk.Frame(p, style="Panel.TFrame")
+        self.rate_frame.pack(fill="x")
+
+        p = self._panel(body, "where settings live")
+        ttk.Radiobutton(p, text="onboard memory", variable=self.mode_var, value=MODE_ONBOARD,
+                        command=lambda: self._send(self.worker.job_set_mode, MODE_ONBOARD)
+                        ).pack(anchor="w")
+        ttk.Radiobutton(p, text="software mode", variable=self.mode_var, value=MODE_HOST,
+                        command=lambda: self._send(self.worker.job_set_mode, MODE_HOST)
+                        ).pack(anchor="w")
+        ttk.Checkbutton(p, text="re-apply my settings when the mouse wakes or reconnects",
+                        variable=self.reapply_var, command=self._save_cfg
+                        ).pack(anchor="w", pady=(6, 0))
+
+        bar = ttk.Frame(r, padding=(18, 0, 18, 12))
+        bar.pack(fill="x")
+        self.toast = ttk.Label(bar, text="", style="Sub.TLabel")
+        self.toast.pack(side="left")
+        ttk.Label(bar, text=f"v{__version__}", style="Sub.TLabel").pack(side="right")
+
+    def _panel(self, parent, title):
+        outer = ttk.Frame(parent, style="Panel.TFrame", padding=(0, 10))
+        outer.pack(fill="x", pady=4)
+        ttk.Label(outer, text=title, style="Head.TLabel").pack(anchor="w", pady=(0, 6))
+        return outer
+
+    def _paint_stages(self):
+        for i, b in enumerate(self.stage_btns):
+            on = i == self.active_stage
+            b.configure(bg=WHITE if on else BLACK, fg=BLACK if on else WHITE)
+
+    def _build_rates(self, rates):
+        for w in self.rate_frame.winfo_children():
+            w.destroy()
+        if not rates:
+            self.rate_panel.pack_forget()
+            return
+        for hz in rates:
+            ttk.Radiobutton(self.rate_frame, text=f"{hz} hz", value=hz,
+                            variable=self.rate_var,
+                            command=lambda hz=hz: self._send(self.worker.job_set_rate, hz)
+                            ).pack(side="left", padx=(0, 12))
+
+    def _draw_battery(self, pct, charging):
+        c = self.batt_canvas
+        c.delete("all")
+        c.create_rectangle(1, 1, 170, 17, outline=WHITE)
+        c.create_rectangle(171, 6, 175, 12, fill=WHITE, outline=WHITE)
+        if pct is not None:
+            c.create_rectangle(3, 3, 3 + int(165 * pct / 100), 15, fill=WHITE, outline="")
+
+    def _send(self, fn, *a):
+        if not self.dev:
+            self._toast("mouse not connected")
+            return
+        self.worker.submit(fn, *a)
+
+    def _use_stage(self, i):
+        try:
+            dpi = int(self.stage_vars[i].get())
+        except ValueError:
+            self._toast("dpi must be a number")
+            return
+        self.active_stage = i
+        self._paint_stages()
+        self._save_cfg()
+        self.mode_var.set(MODE_HOST)
+        self._send(self.worker.job_set_dpi, dpi)
+
+    def _sync_key_entries(self):
+        for _idx, choice, _keys, ent in self.btn_rows:
+            ent.configure(state="normal" if choice.get() == KEY_CHOICE else "disabled")
+
+    def _flash_buttons(self):
+        changes = {}
+        for idx, choice, keys, _ent in self.btn_rows:
+            label = choice.get()
+            if label not in BUTTON_CHOICES:
+                continue
+            action = dict(BUTTON_CHOICES[label])
+            if action["type"] == "keys":
+                try:
+                    parse_keys(keys.get())
+                except ValueError as e:
+                    self._toast(f"key combo: {e}")
+                    return
+                action["keys"] = keys.get().lower()
+            changes[idx] = action
+        if not changes:
+            return
+        self.mode_var.set(MODE_ONBOARD)
+        self._send(self.worker.job_flash_buttons, changes)
+
+    def _on_buttons(self, d):
+        if d["buttons"] is None:
+            self.flash_btn.state(["disabled"])
+            self.btn_note.configure(text=lc(f"not available: {d['error']}"))
+            return
+        self.flash_btn.state(["!disabled"])
+        self.btn_note.configure(text="")
+        for idx, choice, keys, _ent in self.btn_rows:
+            if idx >= len(d["buttons"]):
+                continue
+            a = d["buttons"][idx]
+            if a["type"] == "keys":
+                choice.set(KEY_CHOICE)
+                keys.set(lc(a["keys"]))
+            else:
+                label = lc(describe(a))
+                if label not in BUTTON_CHOICES:
+                    label = "back (default)" if idx == 3 else "forward (default)"
+                choice.set(label)
+                keys.set("")
+        self._sync_key_entries()
+
+    def _save_cfg(self):
+        stages = []
+        for v in self.stage_vars:
+            try:
+                stages.append(int(v.get()))
+            except ValueError:
+                stages.append(800)
+        self.worker.submit(self.worker.job_save_cfg, {
+            "dpi_stages": stages, "active_stage": self.active_stage,
+            "reapply_on_reconnect": self.reapply_var.get(),
+        })
+
+    def _toast(self, text):
+        self.toast.configure(text=lc(text))
+
+    def _pump(self):
+        try:
+            while True:
+                kind, data = self.ui_q.get_nowait()
+                getattr(self, f"_on_{kind}")(data)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._pump)
+
+    def _on_device(self, d):
+        self.dev = d
+        self.title_lbl.configure(text=lc(d["name"]))
+        link = "wireless (lightspeed)" if d["link"] == "wireless" else "usb cable"
+        fw = next((f for f in d["firmware"] if f.startswith("firmware")),
+                  d["firmware"][0] if d["firmware"] else "")
+        self.sub_lbl.configure(text=lc(f"{link}   {fw}   dpi {d['dpi_min']}-{d['dpi_max']}"))
+        self._build_rates(d["rates"])
+        self._toast("connected")
+
+    def _on_state(self, s):
+        if "battery" in s:
+            if s["battery"]:
+                pct, status = s["battery"]
+                self._draw_battery(pct, "charg" in status)
+                self.batt_lbl.configure(text=lc(f"{pct}%   {status}"))
+            else:
+                self.batt_lbl.configure(text="not reported")
+        if "dpi" in s:
+            self.dpi_now.configure(text=f"current: {s['dpi']} dpi")
+            if "toast" in s:
+                self.stage_vars[self.active_stage].set(str(s["dpi"]))
+                self._save_cfg()
+            else:
+                for i, v in enumerate(self.stage_vars):
+                    if v.get().strip() == str(s["dpi"]):
+                        self.active_stage = i
+                        self._paint_stages()
+                        break
+        if s.get("rate"):
+            self.rate_var.set(s["rate"])
+        if s.get("mode") in (MODE_HOST, MODE_ONBOARD):
+            self.mode_var.set(s["mode"])
+        if "toast" in s:
+            self._toast(s["toast"])
+
+    def _on_status(self, s):
+        if not s["connected"]:
+            self.dev = None
+            self.title_lbl.configure(text="mouse not connected")
+            self.sub_lbl.configure(text=lc(s["message"]))
+            self.batt_lbl.configure(text="-")
+            self._draw_battery(None, False)
+
+    def _on_toast(self, text):
+        self._toast(text)
+
+    def _quit(self):
+        self.worker.stop = True
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()

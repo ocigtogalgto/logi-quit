@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+*.log
+*-log.txt
+onboard-backup.json
+openlogi-report.txt
