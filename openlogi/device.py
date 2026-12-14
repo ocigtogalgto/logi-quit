@@ -251,7 +251,29 @@ class Mouse:
                 self._rates = []
         return self._rates
 
+    def _profile_rate(self):
+        """Onboard-profile mice (e.g. PRO X2 SUPERSTRIKE) take the polling rate from
+        byte 0 of the active profile (0=125 ... 6=8000 Hz). Measured on hardware."""
+        if not self.h.has(F_ONBOARD_PROFILES):
+            return None
+        try:
+            from .onboard import Onboard
+            ob = Onboard(self.h)
+            ob.layout
+            idx = ob.rate_index()
+        except DeviceOffline:
+            raise
+        except (HidppError, NoReply):
+            return None
+        return (ob, idx) if idx in EXT_RATES_HZ else None
+
+    def rate_is_saved_on_mouse(self) -> bool:
+        return self._profile_rate() is not None
+
     def get_report_rate(self) -> int | None:
+        pr = self._profile_rate()
+        if pr:
+            return EXT_RATES_HZ[pr[1]]
         if self.h.has(F_EXT_REPORT_RATE):
             return EXT_RATES_HZ.get(self.h.call(F_EXT_REPORT_RATE, 2)[0])
         if self.h.has(F_REPORT_RATE):
@@ -264,6 +286,18 @@ class Mouse:
         if not rates:
             raise HidppError(9, "polling rate can't be changed on this device")
         hz = min(rates, key=lambda r: abs(r - hz))
+        pr = self._profile_rate()
+        if pr:
+            import os
+            from pathlib import Path
+            ob, _ = pr
+            idx = {v: k for k, v in EXT_RATES_HZ.items()}[hz]
+            backup = Path(os.environ.get("APPDATA", ".")) / "OpenLogi" / "backups"
+            ob.set_rate_index(idx, backup)
+            now = self.get_report_rate()
+            if now != hz:
+                raise HidppError(5, f"wrote {hz} Hz but the profile reads back {now} Hz")
+            return hz
         if self.h.has(F_EXT_REPORT_RATE):
             idx = {v: k for k, v in EXT_RATES_HZ.items()}[hz]
             self.h.call(F_EXT_REPORT_RATE, 3, bytes([idx]))
@@ -271,10 +305,8 @@ class Mouse:
             self.h.call(F_REPORT_RATE, 2, bytes([1000 // hz]))
         now = self.get_report_rate()
         if now != hz:
-            # Seen on the PRO X2 SUPERSTRIKE: the write is accepted but ignored.
             raise HidppError(
-                5, f"the mouse accepted {hz} Hz but is still at {now} Hz; "
-                   "this model doesn't allow changing the polling rate this way yet")
+                5, f"the mouse accepted {hz} Hz but is still at {now} Hz")
         return hz
 
     # -- onboard memory vs software mode ----------------------------------

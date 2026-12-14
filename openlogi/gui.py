@@ -121,6 +121,8 @@ class Worker(threading.Thread):
     def _apply_saved(self):
         stages = self.cfg["dpi_stages"]
         rate = self.cfg["rate"] if self.mouse.report_rates() else None
+        if rate and self.mouse.rate_is_saved_on_mouse():
+            rate = None
         self.mouse.apply(dpi=stages[self.cfg["active_stage"]], rate=rate)
 
     def job_set_dpi(self, dpi):
@@ -136,7 +138,8 @@ class Worker(threading.Thread):
         if not self.mouse:
             return
         try:
-            got = self.mouse.apply(rate=hz)["rate"]
+            got = self.mouse.set_report_rate(hz)
+            mode = self.mouse.get_mode()
         except HidppError as e:
             if isinstance(e, DeviceOffline):
                 raise
@@ -144,10 +147,11 @@ class Worker(threading.Thread):
             self.post("toast", f"polling rate not changed: {e}")
             return
         self.cfg["rate"] = got
-        self.cfg["software_mode"] = True
+        if mode == MODE_ONBOARD:
+            self.cfg["software_mode"] = False
         config.save(self.cfg)
-        self.post("state", {"rate": got, "mode": MODE_HOST, "connected": True,
-                            "toast": f"polling rate set to {got} hz"})
+        self.post("state", {"rate": got, "mode": mode, "connected": True,
+                            "toast": f"polling rate set to {got} hz (saved to mouse)"})
 
     def job_set_mode(self, mode):
         if not self.mouse:

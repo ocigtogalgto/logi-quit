@@ -267,6 +267,45 @@ class Onboard:
         self.reload(sector)
         return sector
 
+    def rate_index(self, sector: int | None = None) -> int:
+        return self.read_sector(sector or self.active_sector())[0]
+
+    def set_rate_index(self, idx: int, backup_dir: Path | None = None,
+                       log=lambda *_: None) -> int:
+        if not 0 <= idx <= 6:
+            raise ValueError("rate index must be 0-6")
+        off, _ = self.layout
+        sector = self.active_sector()
+        if not 1 <= sector < min(self.sector_count, 0x100):
+            raise HidppError(3, f"refusing to write sector 0x{sector:04X}")
+        old = self.read_sector(sector)
+        if len(old) != self.sector_size or not crc_ok(old):
+            raise HidppError(3, "current profile checksum is wrong; not touching it")
+        if old[0] > 6:
+            raise HidppError(3, f"unexpected rate byte {old[0]:#x}; nothing written")
+        for i in range(self.button_count):
+            rec = old[off + 4 * i: off + 4 * i + 4]
+            if rec[0] >> 4 not in (0x8, 0x9) and rec != b"\xff\xff\xff\xff":
+                raise HidppError(3, "layout not recognised, nothing written")
+        if backup_dir:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            name = f"profile-{sector:04X}-{time.strftime('%Y%m%d-%H%M%S')}-rate.json"
+            (backup_dir / name).write_text(json.dumps({
+                "sector": sector, "info": self.raw_info.hex(), "data": old.hex()}), "utf-8")
+            log(f"backup saved: {name}")
+        new = bytearray(old)
+        new[0] = idx
+        new = with_crc(bytes(new))
+        if new == old:
+            self.reload(sector)
+            return sector
+        self._write_raw(sector, new)
+        if self.read_sector(sector) != new:
+            self._write_raw(sector, old)
+            raise HidppError(4, "write did not verify; original profile restored")
+        self.reload(sector)
+        return sector
+
     def restore(self, backup_file: Path):
         d = json.loads(Path(backup_file).read_text("utf-8"))
         sector, data = d["sector"], bytes.fromhex(d["data"])

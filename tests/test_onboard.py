@@ -116,6 +116,18 @@ class OnboardTests(unittest.TestCase):
         self.assertEqual((self.fake.mode, self.fake.active), (1, 1))
         self.assertEqual(describe(self.ob.read_buttons()[3]), "Keys: ctrl+shift+m")
 
+    def test_set_rate_index(self):
+        self.assertEqual(self.ob.rate_index(), 3)
+        self.ob.set_rate_index(6)
+        data = bytes(self.fake.mem[1])
+        self.assertTrue(crc_ok(data))
+        self.assertEqual(data[0], 6)
+        old = bytes.fromhex(DUMP["0001"])
+        self.assertEqual([i for i in range(253) if data[i] != old[i]], [0])
+        self.assertEqual((self.fake.mode, self.fake.active), (1, 1))
+        with self.assertRaises(ValueError):
+            self.ob.set_rate_index(7)
+
     def test_restore_to_default(self):
         self.ob.set_buttons({3: {"type": "mouse", "button": "back"},
                              4: {"type": "mouse", "button": "forward"}})
