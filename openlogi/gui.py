@@ -312,7 +312,7 @@ class App:
         self.btn_note.pack(side="left", padx=10)
         self._sync_key_entries()
 
-        p = self._panel(body, "polling rate", blue=False)
+        p = self._panel(body, "polling rate")
         self.rate_panel = p
         self.rate_frame = ttk.Frame(p, style="Panel.TFrame")
         self.rate_frame.pack(fill="x")

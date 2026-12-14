@@ -38,7 +38,7 @@ CHARGING = {0: "discharging", 1: "charging", 2: "charging (slow)",
             3: "fully charged", 4: "charging error"}
 
 # Models that list 0x8061 but ignore it (rate is set inside the onboard profile).
-RATE_IGNORED_MODELS = ("SUPERSTRIKE",)
+RATE_IGNORED_MODELS = ()
 
 MODE_ONBOARD = 1
 MODE_HOST = 2
