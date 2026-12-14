@@ -481,7 +481,7 @@ impl App {
                     ui.label(*name);
                     let h = &mut self.hits[b];
                     ui.add(egui::DragValue::new(&mut h.0).range(1..=ma));
-                    ui.add(egui::DragValue::new(&mut h.1).range(1..=mr));
+                    ui.add(egui::DragValue::new(&mut h.1).range(0..=mr));
                     ui.add(egui::DragValue::new(&mut h.2).range(0..=mh));
                     ui.end_row();
                 }
@@ -491,7 +491,7 @@ impl App {
                     let v = self.hits.clone();
                     self.send(Job::SaveHits(v));
                 }
-                ui.label("actuation 1 = shallowest, rapid trigger 1 = most sensitive, haptics 0 = off");
+                ui.label("actuation 1 = shallowest, rapid trigger 0 = off, haptics 0 = off");
             });
         }
 

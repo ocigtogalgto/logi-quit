@@ -311,16 +311,18 @@ class Mouse:
 
     def get_hits(self, button: int) -> dict:
         r = self.h.call(F_ANALOG_BUTTONS, 2, bytes([button]))
-        return {"actuation": r[1] >> 2, "rapid": r[2] >> 2, "haptics": r[3] >> 2}
+        # byte 2: bit 0 = rapid trigger on, bits 7..2 = level (seen from G HUB);
+        # G HUB turns it off by writing level 1 with bit 0 clear. 0 here means off.
+        return {"actuation": r[1] >> 2, "rapid": (r[2] >> 2) if r[2] & 1 else 0,
+                "haptics": r[3] >> 2}
 
     def set_hits(self, button: int, actuation: int, rapid: int, haptics: int) -> dict:
         caps = self.hits_caps()
-        if not (1 <= actuation <= caps["actuation"] and 1 <= rapid <= caps["rapid"]
+        if not (1 <= actuation <= caps["actuation"] and 0 <= rapid <= caps["rapid"]
                 and 0 <= haptics <= caps["haptics"]):
             raise ValueError("value out of range")
-        cur = self.h.call(F_ANALOG_BUTTONS, 2, bytes([button]))
-        self.h.call(F_ANALOG_BUTTONS, 1, bytes([button, actuation << 2,
-                                                (rapid << 2) | (cur[2] & 0x01), haptics << 2]))
+        rt = (rapid << 2) | 1 if rapid else (1 << 2)
+        self.h.call(F_ANALOG_BUTTONS, 1, bytes([button, actuation << 2, rt, haptics << 2]))
         now = self.get_hits(button)
         want = {"actuation": actuation, "rapid": rapid, "haptics": haptics}
         if now != want:

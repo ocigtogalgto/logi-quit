@@ -254,16 +254,17 @@ impl Mouse {
 
     pub fn get_hits(&self, button: u8) -> Res<Hits> {
         let r = self.h.call(F_HITS, 2, &[button])?;
-        Ok(Hits { actuation: r[1] >> 2, rapid: r[2] >> 2, haptics: r[3] >> 2 })
+        // byte 2: bit 0 = rapid trigger on, bits 7..2 = level (seen from G HUB); 0 = off
+        Ok(Hits { actuation: r[1] >> 2, rapid: if r[2] & 1 != 0 { r[2] >> 2 } else { 0 }, haptics: r[3] >> 2 })
     }
 
     pub fn set_hits(&self, button: u8, a: u8, rt: u8, hp: u8) -> Res<()> {
         let (ma, mr, mh) = self.hits_caps()?;
-        if !(1..=ma).contains(&a) || !(1..=mr).contains(&rt) || hp > mh {
+        if !(1..=ma).contains(&a) || rt > mr || hp > mh {
             return err(3, "hits value out of range");
         }
-        let cur = self.h.call(F_HITS, 2, &[button])?;
-        self.h.call(F_HITS, 1, &[button, a << 2, (rt << 2) | (cur[2] & 1), hp << 2])?;
+        let wire = if rt == 0 { 1 << 2 } else { (rt << 2) | 1 };
+        self.h.call(F_HITS, 1, &[button, a << 2, wire, hp << 2])?;
         let now = self.get_hits(button)?;
         if (now.actuation, now.rapid, now.haptics) != (a, rt, hp) {
             return err(5, "the mouse did not take the new hits settings");

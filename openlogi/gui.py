@@ -29,7 +29,7 @@ BUTTON_CHOICES = {
     "disabled": {"type": "disabled"},
 }
 LOD_BY_NAME = {v: k for k, v in LOD_NAMES.items()}
-HITS_FIELDS = (("actuation", "actuation", 1), ("rapid", "rapid trigger", 1), ("haptics", "haptics", 0))
+HITS_FIELDS = (("actuation", "actuation", 1), ("rapid", "rapid trigger", 0), ("haptics", "haptics", 0))
 
 BACKUP_DIR = config.config_path().parent / "backups"
 
@@ -428,7 +428,7 @@ class App:
         hrow = ttk.Frame(p, style="Panel.TFrame")
         hrow.pack(fill="x", pady=(8, 0))
         ttk.Button(hrow, text="save to mouse", command=self._save_hits).pack(side="left")
-        ttk.Label(hrow, text="actuation 1 = shallowest, rapid trigger 1 = most sensitive, "
+        ttk.Label(hrow, text="actuation 1 = shallowest, rapid trigger 0 = off, "
                   "haptics 0 = off", style="Panel.TLabel").pack(side="left", padx=10)
 
         p = self._panel(body, "buttons")
