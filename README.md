@@ -9,7 +9,7 @@ Not affiliated with or endorsed by Logitech.
 ## What it does
 
 - Battery percentage and charging state
-- DPI (100 to 32,000 in steps of 50) with 5 editable DPI stages
+- DPI (100 to (your max dpi) in steps of 50) with 5 editable DPI stages
 - Polling rate: 125, 250, 500, 1000, 2000, 4000 and 8000 Hz (whatever the mouse reports)
 - Switch between the mouse's **onboard memory** and **software mode**
 - Re-applies your settings automatically when the mouse wakes up or reconnects
