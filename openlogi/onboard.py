@@ -14,9 +14,18 @@ import json
 import time
 from pathlib import Path
 
-from .hidpp import HidppError
+from .hidpp import NoReply, HidppError
 
 F_ONBOARD = 0x8100
+
+# Models whose "get active profile" answer counts from 1, from libratbag's device
+# files (quirk INDEX_OFFSET; libratbag is MIT licensed). Others count from 0.
+ONE_BASED_MODELS = {0xC08B, 0x407F, 0xC08D, 0xC332, 0x4099, 0xC095, 0xC098, 0x409F,
+                    0xC099, 0x4085}
+ZERO_BASED_MODELS = {0x4079, 0xC088, 0x4093, 0xC094, 0xC097, 0xC07E, 0xC08F, 0x405D,
+                     0xC082, 0xC083, 0xC07D, 0x406C, 0xC096, 0x409D, 0x4086, 0xC090,
+                     0xC087, 0x4070, 0xC081, 0x4053, 0xC091, 0x4087, 0xC086, 0x4067,
+                     0xC085, 0xC08C, 0xC084, 0xC092, 0xC09D, 0xC07F, 0xC080, 0x4074}
 
 # byte holding the stage used at power-on (0-based); format 8 confirmed by DpiTest
 DEFAULT_STAGE_BYTE = {f: 1 for f in range(1, 6)}
@@ -216,16 +225,42 @@ class Onboard:
             entries.append((sec, data[i + 2]))
         return entries
 
+    def _one_based(self) -> bool | None:
+        """Whether 'get active profile' counts from 1 on this model (libratbag's
+        INDEX_OFFSET list). None = unknown model."""
+        try:
+            r = self.h.call(0x0003, 0)
+            models = {(r[i] << 8) | r[i + 1] for i in (7, 9, 11)} - {0}
+        except (HidppError, NoReply):
+            return None
+        if models & ONE_BASED_MODELS:
+            return True
+        if models & ZERO_BASED_MODELS:
+            return False
+        return None
+
+    def active_profile(self) -> tuple[int, int]:
+        """(position in the profile directory, sector) of the profile in use."""
+        d = self.directory()
+        if not d:
+            raise HidppError(3, "no onboard profiles")
+        raw = self.h.call(F_ONBOARD, 4)[1]
+        ok = lambda i: 0 <= i < len(d) and d[i][1] and 1 <= d[i][0] < min(self.sector_count, 0x100)
+        one = self._one_based()
+        if one is None:
+            # unknown model: newer profile formats (SUPERSTRIKE) count from 1
+            one = self.profile_format >= 6
+        order = [raw - 1, raw] if one else [raw, raw - 1]
+        for i in order:
+            if ok(i):
+                return i, d[i][0]
+        for i, (sec, en) in enumerate(d):
+            if ok(i):
+                return i, sec
+        raise HidppError(3, "no enabled onboard profile")
+
     def active_sector(self) -> int:
-        r = self.h.call(F_ONBOARD, 4)
-        sec = (r[0] << 8) | r[1]
-        if not 1 <= sec < self.sector_count:
-            # running from ROM defaults: use the first enabled flash profile
-            enabled = [s for s, e in self.directory() if e]
-            if not enabled:
-                raise HidppError(3, "no enabled onboard profile")
-            sec = enabled[0]
-        return sec
+        return self.active_profile()[1]
 
     def _write_raw(self, sector: int, data: bytes):
         self.h.call(F_ONBOARD, 6, bytes([sector >> 8, sector & 0xFF, 0, 0,
@@ -422,4 +457,7 @@ class Onboard:
     def reload(self, sector: int):
         """Make the mouse use the freshly written profile."""
         self.h.call(F_ONBOARD, 1, bytes([1]))                       # onboard mode
-        self.h.call(F_ONBOARD, 3, bytes([sector >> 8, sector & 0xFF]))  # activate profile
+        pos = next((i for i, (sec, _e) in enumerate(self.directory()) if sec == sector), None)
+        if pos is None:
+            raise HidppError(3, f"sector 0x{sector:04X} is not in the profile directory")
+        self.h.call(F_ONBOARD, 3, bytes([0, pos + 1]))  # activate profile (counted from 1)

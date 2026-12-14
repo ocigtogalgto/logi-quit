@@ -2,6 +2,15 @@ use crate::hid::{err, Hidpp, Res};
 
 pub const F_ONBOARD: u16 = 0x8100;
 
+/// Models whose "get active profile" answer counts from 1, from libratbag's device files
+/// (quirk INDEX_OFFSET; libratbag is MIT licensed). The ones listed after count from 0.
+const ONE_BASED_MODELS: &[u16] = &[0xC08B, 0x407F, 0xC08D, 0xC332, 0x4099, 0xC095, 0xC098, 0x409F, 0xC099, 0x4085];
+const ZERO_BASED_MODELS: &[u16] = &[
+    0x4079, 0xC088, 0x4093, 0xC094, 0xC097, 0xC07E, 0xC08F, 0x405D, 0xC082, 0xC083, 0xC07D, 0x406C,
+    0xC096, 0x409D, 0x4086, 0xC090, 0xC087, 0x4070, 0xC081, 0x4053, 0xC091, 0x4087, 0xC086, 0x4067,
+    0xC085, 0xC08C, 0xC084, 0xC092, 0xC09D, 0xC07F, 0xC080, 0x4074,
+];
+
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for b in data {
@@ -220,26 +229,53 @@ impl<'a> Onboard<'a> {
         Ok(out)
     }
 
-    pub fn active_sector(&self) -> Res<u16> {
-        let r = self.h.call(F_ONBOARD, 4, &[])?;
-        let s = ((r[0] as u16) << 8) | r[1] as u16;
-        if s >= 1 && s < self.sectors {
-            return Ok(s);
-        }
+    pub fn directory(&self) -> Res<Vec<(u16, u8)>> {
         let d = self.read_sector(0)?;
         if !crc_ok(&d) {
             return err(3, "profile directory checksum is wrong");
         }
+        let mut out = Vec::new();
         let mut i = 0;
         while i + 4 <= d.len() - 2 {
             let sec = ((d[i] as u16) << 8) | d[i + 1] as u16;
             if sec == 0xFFFF {
                 break;
             }
-            if d[i + 2] != 0 {
-                return Ok(sec);
-            }
+            out.push((sec, d[i + 2]));
             i += 4;
+        }
+        Ok(out)
+    }
+
+    /// Whether "get active profile" counts from 1 on this model (libratbag INDEX_OFFSET list).
+    fn one_based(&self) -> Option<bool> {
+        let r = self.h.call(0x0003, 0, &[]).ok()?;
+        let models: Vec<u16> = [7usize, 9, 11].iter().map(|i| ((r[*i] as u16) << 8) | r[i + 1] as u16).filter(|m| *m != 0).collect();
+        if models.iter().any(|m| ONE_BASED_MODELS.contains(m)) {
+            return Some(true);
+        }
+        if models.iter().any(|m| ZERO_BASED_MODELS.contains(m)) {
+            return Some(false);
+        }
+        None
+    }
+
+    pub fn active_sector(&self) -> Res<u16> {
+        let d = self.directory()?;
+        let raw = self.h.call(F_ONBOARD, 4, &[])?[1] as i32;
+        let limit = self.sectors.min(0x100);
+        let ok = |i: i32| i >= 0 && (i as usize) < d.len() && d[i as usize].1 != 0 && d[i as usize].0 >= 1 && d[i as usize].0 < limit;
+        let one = self.one_based().unwrap_or(self.format >= 6);
+        let order = if one { [raw - 1, raw] } else { [raw, raw - 1] };
+        for i in order {
+            if ok(i) {
+                return Ok(d[i as usize].0);
+            }
+        }
+        for i in 0..d.len() as i32 {
+            if ok(i) {
+                return Ok(d[i as usize].0);
+            }
         }
         err(3, "no enabled onboard profile")
     }
@@ -258,7 +294,12 @@ impl<'a> Onboard<'a> {
 
     pub fn reload(&self, sector: u16) -> Res<()> {
         self.h.call(F_ONBOARD, 1, &[1])?;
-        self.h.call(F_ONBOARD, 3, &[(sector >> 8) as u8, sector as u8])?;
+        let pos = self.directory()?.iter().position(|(s, _)| *s == sector);
+        let pos = match pos {
+            Some(p) => p,
+            None => return err(3, format!("sector {sector:04x} is not in the profile directory")),
+        };
+        self.h.call(F_ONBOARD, 3, &[0, (pos + 1) as u8])?;
         Ok(())
     }
 
