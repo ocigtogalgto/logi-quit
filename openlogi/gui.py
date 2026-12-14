@@ -32,7 +32,7 @@ SIDE_BUTTONS = ((4, "forward button"), (3, "back button"))
 BACKUP_DIR = config.config_path().parent / "backups"
 
 BLACK = "#000000"
-WHITE = "#ffffff"
+WHITE = "#00b8fc"
 FONT = "Segoe UI"
 POLL_SECONDS = 4
 
