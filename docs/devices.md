@@ -13,6 +13,7 @@ used with Open Logi on real hardware.
 | Mouse | USB ids | Status |
 |---|---|---|
 | PRO X2 SUPERSTRIKE | receiver c54d | everything: battery, dpi stages, lift-off, hits, polling rate up to 8000 hz, buttons (profile format 8) |
+| PRO X Superlight 2 | receiver c54d | works (tested by the owner) |
 
 ## Should work (profile formats 1-5, same as libratbag)
 
@@ -49,7 +50,7 @@ Battery, DPI, polling rate, every button and saving to the mouse.
 |---|---|
 | G602 | libratbag needs a special case for its profile layout; Open Logi doesn't have it yet |
 | MX Master / Anywhere / Vertical / Ergo, M-series | no onboard profiles: battery and DPI only, buttons need a different feature (0x1B04) that isn't added yet |
-| PRO X Superlight 2 and other new mice | not in libratbag yet; needs a report |
+| other new mice | not in libratbag yet; needs a report |
 
 ## Not possible
 
