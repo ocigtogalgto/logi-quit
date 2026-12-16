@@ -10,8 +10,8 @@ Status: approved plan, not started · Captured at commit `795041b` · 2026-12-16
 | **Who for** | The public, via a public GitHub repo |
 | **Built by** | GitHub Actions from the `v0.1.0` tag, published the moment the tag is pushed |
 | **Who goes live** | The owner: makes the repo public, then pushes the tag |
-| **Must be fixed first** | DPI clicks turning off saved buttons; DPI stages not read from the mouse; unsafe interrupted saves; silent crashes |
-| **Accepted risks** | Webhook link extractable from downloads (D10); no multi-profile test (D16); unsigned exe (D8) |
+| **Must be fixed first** | DPI stages not read from the mouse; unsafe interrupted saves; silent crashes |
+| **Accepted risks** | Webhook link extractable from downloads (D10); no multi-profile test (D16); unsigned exe (D8); DPI clicks switch to software mode (D26, known issue) |
 
 ## Problem
 
@@ -44,12 +44,9 @@ Open Logi works on the owner's two mice, but it isn't ready for strangers:
 - **Settings are kept per mouse,** keyed by the mouse's name plus model id from `0x0003`, not one global list.
 - **If the profile can't be read or the layout isn't supported,** show the live DPI, grey out "save stages", and explain why. Never fall back to defaults that could then be written.
 
-### 2. Clicking a DPI stage (D4, D13)
+### 2. Clicking a DPI stage: deferred (D26)
 
-- **Test live change first.** Change DPI with `0x2202` fn6 / `0x2201` fn3 while staying in onboard mode, then read it back. Run this once on the Superstrike before writing the code.
-- **If live change works:** a stage click changes DPI live and stays in onboard mode. Saved buttons, rate, lift-off and HITS keep working.
-- **If it doesn't:** a stage click only selects the stage. "Save stages to mouse" writes them, with the selected stage becoming the one the mouse starts on.
-- **Either way,** a DPI click never switches the mouse to software mode on its own. Software mode only changes when the user picks it in "mode".
+Left as it is for v0.1.0. Clicking a stage still switches the mouse to software mode, which pauses its saved buttons, polling rate, lift-off and HITS until you pick "onboard memory" again in "mode". This goes in the release notes as a known issue. The plan from D4/D13 (test live change, else select-only) moves to the next version.
 
 ### 3. Safe saves and restore (D14)
 
@@ -127,12 +124,12 @@ The same steps in the app's "send report" button and in `Report.bat`:
   - backup and restore round trip
   - report text limits and that pings are blocked
 - **On the owner's PC** (shell access to the "open logi" folder):
-  - the live-DPI test (step 2)
   - a manual-run CI build of the `.exe`
-  - D3 quick check, Superstrike: rapid trigger 0 saves and shows off; a DPI click keeps the side buttons; stages shown match G HUB
+  - D3 quick check, Superstrike: rapid trigger 0 saves and shows off; stages shown match G HUB
   - Superlight 2: connects and stages read correctly
   - send one report with data and one without
 - **Not tested** (D16): two or more onboard profiles; saving on any "should work" mouse.
+- **Dropped with D26:** the live-DPI test and the "DPI click keeps the side buttons" check.
 
 ## Edge cases
 
@@ -170,12 +167,14 @@ The same steps in the app's "send report" button and in `Report.bat`:
 | D23 | Auto release | Publish immediately on tag (owner's choice over a draft); tests first, nothing published on failure | Owner prefers one step | Red Team | 2026-12-16 |
 | D24 | Go-live trigger | Owner pushes the `v0.1.0` tag himself | With D23 the tag push is the release | Red Team | 2026-12-16 |
 | D25 | Trademarks | Keep "Open Logi"; "works with Logitech G mice" wording; disclaimer in README, notes and app | Lowers trademark risk without a rename | Red Team | 2026-12-16 |
+| D26 | DPI-click bug | Not fixed in v0.1.0; known-issue note in the release notes; replaces D4 and D13 for this release | Owner chose to ship sooner | Interview | 2026-12-16 |
+| D27 | DPI stage source | Keep D12 (stages read from the mouse, per mouse) despite D26 | Saving default stages over G HUB ones loses data; the click bug can be undone | Interview | 2026-12-16 |
 
 ## Dependency Graph & Implementation Order
 
 ```
 version bump (D5) ───────────────────────────────────────────────┐
-live-DPI hardware test ──> DPI stages from mouse (D12) ──> click behaviour (D4/D13) ─┤
+DPI stages from mouse (D12, D27) ────────────────────────────────┤
 safe saves + restore (D14) ──────────────────────────────────────┤
 crash popup + log (D15) ──> report flow in app + Report.bat (D19-D21) ─┤
 README + devices.md (D11, D17, D25, D8) ─────────────────────────┤
@@ -191,8 +190,8 @@ release workflow (D22, D23) ─────────────────�
 ```
 
 1. Bump the version to 0.1.0.
-2. Live-DPI hardware test on the Superstrike.
-3. DPI stages read from the mouse, per mouse (D12), then click behaviour (D4/D13).
+2. ~~Live-DPI hardware test~~ dropped (D26).
+3. DPI stages read from the mouse, per mouse (D12, D27). Click behaviour unchanged (D26).
 4. Safe saves, rollback and the restore button (D14).
 5. Crash message box and log (D15).
 6. Report flow in the app, then the clean public `Report.bat` (D19-D21).
