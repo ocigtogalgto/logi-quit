@@ -1,0 +1,270 @@
+{
+  "specName": "release-v0-1-0",
+  "timestamp": "2026-12-16",
+  "status": "spec-written",
+  "qaLog": [
+    {
+      "area": "Users",
+      "question": "Who is Open Logi for?",
+      "answer": "Public release"
+    },
+    {
+      "area": "Scope",
+      "question": "What should people download?",
+      "answer": "Just OpenLogi.exe"
+    },
+    {
+      "area": "Quality gate",
+      "question": "What has to pass before release?",
+      "answer": "Already tested it"
+    },
+    {
+      "area": "Known bugs",
+      "question": "Fix the DPI-click bug first?",
+      "answer": "Fix first, test live change"
+    },
+    {
+      "area": "Versioning",
+      "question": "Version number?",
+      "answer": "v0.1.0"
+    },
+    {
+      "area": "Publishing",
+      "question": "How is the release page created?",
+      "answer": "I prep, you click"
+    },
+    {
+      "area": "Publishing",
+      "question": "When does the repo go public?",
+      "answer": "With this release"
+    },
+    {
+      "area": "Signing",
+      "question": "Unknown-publisher warning?",
+      "answer": "Unsigned + clear note"
+    },
+    {
+      "area": "Security",
+      "question": "How do non-friends send reports?",
+      "answer": "Report.bat flow without GitHub account: describe, preview, edit/confirm, y/n device data, confirm, send"
+    },
+    {
+      "area": "Security",
+      "question": "Webhook protection level?",
+      "answer": "New webhook given ([webhook URL redacted]); accept risk + free fixes"
+    },
+    {
+      "area": "Docs",
+      "question": "How to describe supported mice?",
+      "answer": "One list tested, one should work"
+    },
+    {
+      "area": "Red team",
+      "question": "Red-team pass?",
+      "answer": "Yes"
+    },
+    {
+      "area": "Red team",
+      "question": "DPI stage source?",
+      "answer": "Read from the mouse"
+    },
+    {
+      "area": "Red team",
+      "question": "Click fallback?",
+      "answer": "Select only, save with button"
+    },
+    {
+      "area": "Red team",
+      "question": "Interrupted save?",
+      "answer": "Auto-retry + restore button"
+    },
+    {
+      "area": "Red team",
+      "question": "Crashes?",
+      "answer": "Popup + option to generate a log, showing exactly where it is stored"
+    },
+    {
+      "area": "Red team",
+      "question": "Multi-profile testing?",
+      "answer": "Ship as planned"
+    },
+    {
+      "area": "Red team",
+      "question": "Label should-work mice?",
+      "answer": "Yes, add the note"
+    },
+    {
+      "area": "Red team",
+      "question": "Hide personal email?",
+      "answer": "Hide it"
+    },
+    {
+      "area": "Red team",
+      "question": "Report flow home?",
+      "answer": "Both"
+    },
+    {
+      "area": "Red team",
+      "question": "Send failure message?",
+      "answer": "Saved path + GitHub link"
+    },
+    {
+      "area": "Red team",
+      "question": "Build order?",
+      "answer": "GitHub builds it"
+    },
+    {
+      "area": "Red team",
+      "question": "Auto release?",
+      "answer": "Publish right away"
+    },
+    {
+      "area": "Red team",
+      "question": "Who pushes the tag?",
+      "answer": "You push the tag"
+    },
+    {
+      "area": "Red team",
+      "question": "Trademarks?",
+      "answer": "Keep name + clear wording"
+    },
+    {
+      "area": "Spec",
+      "question": "Plan format?",
+      "answer": "Markdown in the repo"
+    }
+  ],
+  "coverageMap": {
+    "Users": "done",
+    "Scope": "done",
+    "Quality gate": "done",
+    "Known bugs": "done",
+    "Versioning": "done",
+    "Publishing": "done",
+    "Signing": "done",
+    "Security": "done",
+    "Docs": "done"
+  },
+  "capturedAtCommit": "795041b",
+  "baseline": {
+    "derivedFrom": "codebase",
+    "capturedAtCommit": "795041b",
+    "claims": [
+      {
+        "id": "C1",
+        "area": "Versioning",
+        "claim": "rust/Cargo.toml version is 0.2.0",
+        "evidence": "rust/Cargo.toml"
+      },
+      {
+        "id": "C2",
+        "area": "Known bugs",
+        "claim": "Rust UI DPI stages come from global config, not the mouse",
+        "evidence": "rust/src/app.rs:287, rust/src/config.rs"
+      },
+      {
+        "id": "C3",
+        "area": "Known bugs",
+        "claim": "SetDpi switches the mouse to host mode",
+        "evidence": "rust/src/app.rs Job::SetDpi"
+      },
+      {
+        "id": "C4",
+        "area": "Known bugs",
+        "claim": "patch() returns early on write error without rollback",
+        "evidence": "rust/src/onboard.rs patch"
+      },
+      {
+        "id": "C5",
+        "area": "Known bugs",
+        "claim": "main.rs uses windows_subsystem=windows and panic=abort with no crash reporting",
+        "evidence": "rust/src/main.rs, rust/Cargo.toml"
+      },
+      {
+        "id": "C6",
+        "area": "Security",
+        "claim": "commit 3661ce1 authored with a personal email",
+        "evidence": "git log"
+      },
+      {
+        "id": "C7",
+        "area": "Publishing",
+        "claim": "no tags, no releases, repo private",
+        "evidence": "git ls-remote --tags; GitHub"
+      },
+      {
+        "id": "C8",
+        "area": "Docs",
+        "claim": "README describes Python-only, Superlight 2-only version",
+        "evidence": "README.md"
+      }
+    ]
+  },
+  "driftLedger": [],
+  "previewUrl": null,
+  "sourceIssue": null,
+  "feedbackRounds": [],
+  "redTeamStatus": "completed",
+  "redTeamFindings": [
+    {
+      "n": 1,
+      "title": "DPI stages from local file, shared across mice",
+      "severity": "critical",
+      "resolvedBy": "D12"
+    },
+    {
+      "n": 2,
+      "title": "Click-to-save reorders stages and wears flash",
+      "severity": "major",
+      "resolvedBy": "D13"
+    },
+    {
+      "n": 3,
+      "title": "Interrupted write not rolled back; no restore in exe",
+      "severity": "major",
+      "resolvedBy": "D14"
+    },
+    {
+      "n": 4,
+      "title": "Silent crashes",
+      "severity": "major",
+      "resolvedBy": "D15"
+    },
+    {
+      "n": 5,
+      "title": "Quick check skips profile-selection change",
+      "severity": "major",
+      "resolvedBy": "D16, D17"
+    },
+    {
+      "n": 6,
+      "title": "Personal email in git history",
+      "severity": "major",
+      "resolvedBy": "D18"
+    },
+    {
+      "n": 7,
+      "title": "Report.bat placement and antivirus pattern",
+      "severity": "major",
+      "resolvedBy": "D19"
+    },
+    {
+      "n": 8,
+      "title": "Private webhook and /testsend in current script; failure message",
+      "severity": "major",
+      "resolvedBy": "D20, D21"
+    },
+    {
+      "n": 9,
+      "title": "Exe not tied to tag",
+      "severity": "minor",
+      "resolvedBy": "D22, D23, D24"
+    },
+    {
+      "n": 10,
+      "title": "Trademarks",
+      "severity": "minor",
+      "resolvedBy": "D25"
+    }
+  ]
+}
