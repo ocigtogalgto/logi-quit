@@ -525,6 +525,7 @@ impl eframe::App for App {
                 ui.label(&self.toast);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
+                    ui.label(RichText::new("not affiliated with logitech").weak());
                 });
             });
         });

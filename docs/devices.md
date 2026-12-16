@@ -17,7 +17,9 @@ used with Open Logi on real hardware.
 
 ## Should work (profile formats 1-5, same as libratbag)
 
-Battery, DPI, polling rate, every button and saving to the mouse.
+Battery, DPI, polling rate and every button should work. **Reading works, but saving to the
+mouse hasn't been tested on any of these yet.** Open Logi backs up the profile before every
+save, and you can put it back with "restore backup".
 
 | Mouse | USB ids | Notes |
 |---|---|---|

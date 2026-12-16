@@ -1,71 +1,112 @@
 # Open Logi
 
-An open-source, lightweight replacement for G HUB for the **Logitech G PRO X SUPERLIGHT 2**.
-It talks to the mouse directly over Logitech's HID++ 2.0 protocol, so it needs no
-Logitech software or background services.
+A small, open-source settings app for Logitech G mice. It talks to the mouse directly
+and saves your settings into the mouse's own memory, so nothing needs to keep running
+in the background, and you don't need G HUB.
 
-Not affiliated with or endorsed by Logitech.
+Open Logi works with Logitech G mice. It is not affiliated with or endorsed by Logitech.
+
+## Download and first run
+
+1. Download **`OpenLogi.exe`** from the [latest release](../../releases/latest).
+   It's one portable file: no installer, no Python.
+2. Double-click it. Windows will probably say **"Windows protected your PC"**, because the
+   file isn't signed with a paid certificate yet. Click **More info**, then **Run anyway**.
+3. Close G HUB first, including its tray icon. If both run, G HUB overwrites your settings.
+
+To check that your download is the real one, compare its SHA-256 checksum with the one
+on the release page. In PowerShell: `Get-FileHash OpenLogi.exe`.
 
 ## What it does
 
 - Battery percentage and charging state
-- DPI (100 to (your max dpi) in steps of 50) with 5 editable DPI stages
-- Polling rate: 125, 250, 500, 1000, 2000, 4000 and 8000 Hz (whatever the mouse reports)
-- Switch between the mouse's **onboard memory** and **software mode**
-- Re-applies your settings automatically when the mouse wakes up or reconnects
-- Works over the LIGHTSPEED receiver or the USB cable
-- Command line for scripts and hotkeys
+- DPI: 5 stages, read from and saved to the mouse (100 up to your mouse's max DPI)
+- Lift-off distance (low, medium, high) on mice that support it
+- Polling rate, up to 8000 Hz on mice that support it
+- Every button: mouse buttons, key combos, media keys, DPI and profile functions
+- HITS on the PRO X2 SUPERSTRIKE: actuation point, rapid trigger (0 = off) and click haptics
+- Onboard memory or software mode
+- Several mice and receivers at once, with a mouse picker
+- A backup of the mouse's profile before every save, and a "restore backup" list.
+  A save that gets cut off is put back automatically.
 
-## Install (Windows)
+## Mice
 
-1. Install Python 3.10+ from python.org (tick "Add python.exe to PATH").
-2. Double-click `Setup.bat`.
-3. Double-click `OpenLogi.bat`.
+**Tested**
 
-**Close G HUB first** (including its tray icon). If both run, G HUB will overwrite
-Open Logi's settings.
+| Mouse | Notes |
+|---|---|
+| PRO X2 SUPERSTRIKE | everything above |
+| PRO X Superlight 2 | |
 
-## Command line
+**Should work.** These use the same profile formats as the tested ones, according to
+[libratbag](https://github.com/libratbag/libratbag)'s device data. Reading settings
+should work. Saving to the mouse hasn't been tested on them yet; a backup is made
+first. Full list: [docs/devices.md](docs/devices.md).
+
+G502 X / X PLUS / X Wireless, G502 Hero, G502 Proteus, G604, G Pro Wireless,
+PRO X Superlight (first one), G Pro, G303, G302, G402, G403, G603, G703, G705, G900,
+G903, G102 / G103 / G203, G305, MX518 (2019).
+
+**Not possible:** mice on the basic "Wireless Receiver" (USB id c542), such as cheap
+office mice. That receiver has no settings channel at all.
+
+## Known issue in v0.1.0
+
+Clicking a DPI stage switches the mouse to **software mode**. In software mode the
+settings saved on the mouse (buttons, polling rate, lift-off, HITS) pause until you
+pick **onboard memory** again under "mode". To change DPI and keep everything else,
+edit the stages and press **save stages to mouse**. This is fixed in the next version.
+
+## Report a problem or ask for your mouse
+
+- In the app: **send report** at the bottom. You describe the issue, check it, choose
+  whether to include your mouse's read-only device data, and send it. No account needed.
+- If the app won't start: run **`Report.bat`** from the release page. Same steps.
+- Or open a [GitHub issue](../../issues).
+
+Reports go to the developer's Discord channel. Don't include passwords or personal details.
+
+If the app crashes, it offers to write a log file and shows exactly where it saved it.
+You can attach that log to a report.
+
+## Where things are kept
+
+`%APPDATA%\OpenLogi\`:
+- `backups\` holds a copy of the mouse's profile from before each save
+- `logs\` holds crash logs
+- `reports\` holds a copy of each report
+- `settings-rs.json` holds the app's own settings
+
+## Build it yourself
+
+Windows, with Rust and Visual Studio's C++ tools installed:
 
 ```
-openlogi-cli list              list Logitech receivers/mice
-openlogi-cli info --features   device, firmware, battery, DPI, polling, HID++ features
-openlogi-cli dpi 1600          set DPI
-openlogi-cli rate 2000         set polling rate (Hz)
-openlogi-cli battery
-openlogi-cli mode onboard      go back to the mouse's own profile
+cd rust
+cargo build --release
 ```
 
-## Onboard memory vs software mode
+The release `.exe` is built by GitHub Actions from the version tag
+(`.github/workflows/release.yml`).
 
-The mouse stores profiles in its own memory. While that "onboard" mode is on,
-software changes don't stick, so changing DPI or polling rate switches the mouse into
-software mode. In software mode the mouse forgets settings when it powers off, so keep
-Open Logi running (or run `openlogi-cli dpi ...` at login). Choosing **Onboard memory**
-puts the mouse back on its saved profile.
-
-## Not yet supported
-
-- Writing onboard profiles (permanent DPI/polling saved in the mouse)
-- Button remapping and macros
-- Firmware updates (use Logitech's tool for these)
+The `openlogi/` folder holds the original Python version, kept for development and
+hardware tests. Run its tests with `python -m unittest discover tests`.
 
 ## How it works
 
-`openlogi/hidpp.py` sends 20-byte HID++ long reports to the receiver's vendor
-interface (usage page 0xFF00) and matches replies by feature index and software id.
-`openlogi/device.py` uses these features:
+Open Logi sends HID++ 2.0 messages to the receiver's vendor interface. It uses these features:
 
 | Feature | ID | Used for |
 |---|---|---|
-| Root | 0x0000 | ping, feature lookup |
-| Device name | 0x0005 | name |
-| Firmware info | 0x0003 | version |
-| Unified battery | 0x1004 | battery |
-| Adjustable DPI | 0x2201 | DPI |
-| Extended report rate | 0x8061 | polling up to 8 kHz |
-| Onboard profiles | 0x8100 | onboard/software mode |
+| Device name, firmware | 0x0005, 0x0003 | name, version, model id |
+| Battery | 0x1004, 0x1000 | battery |
+| Adjustable DPI | 0x2201, 0x2202 | DPI, lift-off distance |
+| Report rate | 0x8060, 0x8061 | polling rate |
+| Onboard profiles | 0x8100 | buttons, DPI stages, polling rate, mode |
+| Analog buttons (HITS) | 0x1B0C | actuation, rapid trigger, haptics |
 
-Run the tests (simulated mouse, no hardware needed): `python -m unittest discover tests`
+Saving reads the profile, checks its checksum, backs it up, writes it, reads it back,
+and puts the old one back if anything doesn't match.
 
 Licence: MIT
