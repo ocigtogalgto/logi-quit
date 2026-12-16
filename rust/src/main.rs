@@ -5,6 +5,7 @@ mod crash;
 mod device;
 mod hid;
 mod onboard;
+mod report;
 
 fn main() {
     crash::install_panic_hook();

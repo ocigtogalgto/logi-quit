@@ -21,6 +21,7 @@ enum Job {
     SaveButtons(Vec<(usize, Action)>),
     Switch(String),
     Restore(std::path::PathBuf),
+    SendReport { text: String, data: bool, log: Option<std::path::PathBuf> },
 }
 
 enum Msg {
@@ -32,6 +33,7 @@ enum Msg {
     Hits(Vec<(u8, u8, u8)>),
     Toast(String),
     Backups(Vec<(std::path::PathBuf, String)>),
+    ReportDone(Result<std::path::PathBuf, (String, Option<std::path::PathBuf>)>),
     Gone(String),
 }
 
@@ -187,6 +189,23 @@ impl Worker {
     }
 
     fn job(&mut self, job: Job) -> Result<(), Error> {
+        if let Job::SendReport { text, data, log } = job {
+            let r = crate::report::Report {
+                description: text,
+                device_data: if data { Some(crate::report::device_dump()) } else { None },
+                log: log.and_then(|p| {
+                    let name = p.file_name()?.to_string_lossy().to_string();
+                    Some((name, std::fs::read_to_string(&p).ok()?))
+                }),
+            };
+            let saved = crate::report::save(&r).ok();
+            let res = match crate::report::send(&r) {
+                Ok(()) => Ok(saved.unwrap_or_default()),
+                Err(e) => Err((e, saved)),
+            };
+            self.post(Msg::ReportDone(res));
+            return Ok(());
+        }
         if let Job::Restore(path) = job {
             let m = match &self.mouse { Some(m) => m, None => { self.toast("mouse not connected"); return Ok(()) } };
             let ob = Onboard::new(&m.h)?;
@@ -260,10 +279,28 @@ impl Worker {
                 self.toast("buttons saved to the mouse");
                 self.list_backups();
             }
-            Job::Switch(_) | Job::Restore(_) => {}
+            Job::Switch(_) | Job::Restore(_) | Job::SendReport { .. } => {}
         }
         Ok(())
     }
+}
+
+#[derive(PartialEq)]
+enum Step {
+    Describe,
+    Preview,
+    Data,
+    Confirm,
+    Sending,
+    Done(String),
+}
+
+struct ReportUi {
+    step: Step,
+    text: String,
+    data: bool,
+    log: Option<std::path::PathBuf>,
+    use_log: bool,
 }
 
 struct BtnRow {
@@ -300,6 +337,7 @@ pub struct App {
     toast: String,
     backups: Vec<(std::path::PathBuf, String)>,
     backup_pick: usize,
+    report: Option<ReportUi>,
 }
 
 fn choices() -> Vec<String> {
@@ -364,7 +402,7 @@ impl App {
             mice: vec![], current: String::new(), battery: None, dpi_now: None,
             rates: vec![], rate: None, lod_ok: false, lod: None, hits_caps: None, hits: vec![],
             buttons: vec![], buttons_err: None, mode: None, toast: String::new(),
-            backups: vec![], backup_pick: 0,
+            backups: vec![], backup_pick: 0, report: None,
         }
     }
 
@@ -442,6 +480,17 @@ impl App {
                     self.buttons_err = Some(e);
                 }
                 Msg::Hits(v) => self.hits = v,
+                Msg::ReportDone(r) => {
+                    if let Some(ui) = &mut self.report {
+                        ui.step = Step::Done(match r {
+                            Ok(p) => format!("sent. thank you!\n\na copy is saved at:\n{}", p.display()),
+                            Err((e, Some(p))) => format!(
+                                "couldn't send: {e}.\n\nyour report is saved at:\n{}\n\nyou can try again later, or post it at:\n{}",
+                                p.display(), crate::report::ISSUES_URL),
+                            Err((e, None)) => format!("couldn't send or save the report: {e}.\n\nyou can describe the problem at:\n{}", crate::report::ISSUES_URL),
+                        });
+                    }
+                }
                 Msg::Backups(v) => {
                     self.backups = v;
                     self.backup_pick = 0;
@@ -469,12 +518,17 @@ impl eframe::App for App {
         self.pump();
         egui::TopBottomPanel::bottom("bar").frame(egui::Frame::none().fill(BLACK).inner_margin(12.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if ui.button("send report").clicked() && self.report.is_none() {
+                    let log = crate::crash::newest_log();
+                    self.report = Some(ReportUi { step: Step::Describe, text: String::new(), data: true, use_log: false, log });
+                }
                 ui.label(&self.toast);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
                 });
             });
         });
+        self.report_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BLACK).inner_margin(18.0)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.body(ui));
         });
@@ -483,6 +537,85 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn report_window(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut send: Option<Job> = None;
+        if let Some(r) = &mut self.report {
+            egui::Window::new("send a report")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(egui::Frame::window(&ctx.style()).fill(BLACK).stroke(egui::Stroke::new(1.0_f32, WHITE)))
+                .show(ctx, |ui| match &r.step {
+                    Step::Describe => {
+                        ui.label("describe the issue in as much detail as you can: which mouse, what you did, what happened.");
+                        ui.add(egui::TextEdit::multiline(&mut r.text).desired_rows(8).desired_width(440.0).char_limit(crate::report::MAX_TEXT));
+                        ui.label(format!("{} / {}", r.text.chars().count(), crate::report::MAX_TEXT));
+                        ui.horizontal(|ui| {
+                            if ui.button("cancel").clicked() { close = true; }
+                            if ui.add_enabled(!r.text.trim().is_empty(), egui::Button::new("next")).clicked() { r.step = Step::Preview; }
+                        });
+                    }
+                    Step::Preview => {
+                        ui.label("this is what you wrote:");
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| { ui.label(r.text.trim()); });
+                        ui.horizontal(|ui| {
+                            if ui.button("edit").clicked() { r.step = Step::Describe; }
+                            if ui.button("looks good").clicked() { r.step = Step::Data; }
+                        });
+                    }
+                    Step::Data => {
+                        ui.label("include your mouse's device data? it helps add support for your mouse.");
+                        ui.label("it's read-only: usb ids, model name, firmware, supported features, battery, dpi and the settings saved on the mouse. no names, serial numbers or files.");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut r.data, true, "yes, include it");
+                            ui.radio_value(&mut r.data, false, "no");
+                        });
+                        if r.log.is_some() {
+                            ui.checkbox(&mut r.use_log, "also attach the newest crash log");
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("back").clicked() { r.step = Step::Preview; }
+                            if ui.button("next").clicked() { r.step = Step::Confirm; }
+                        });
+                    }
+                    Step::Confirm => {
+                        ui.label("ready to send:");
+                        ui.label(format!("  - your description ({} characters)", r.text.trim().chars().count()));
+                        ui.label(if r.data { "  - device data" } else { "  - no device data" });
+                        if r.use_log && r.log.is_some() { ui.label("  - the newest crash log"); }
+                        ui.add_space(6.0);
+                        ui.label("it goes to the open logi developer's discord channel. don't include passwords or personal details.");
+                        ui.horizontal(|ui| {
+                            if ui.button("back").clicked() { r.step = Step::Data; }
+                            if ui.button("send report").clicked() {
+                                send = Some(Job::SendReport {
+                                    text: r.text.trim().to_string(),
+                                    data: r.data,
+                                    log: if r.use_log { r.log.clone() } else { None },
+                                });
+                                r.step = Step::Sending;
+                            }
+                        });
+                    }
+                    Step::Sending => {
+                        ui.label("sending... (reading device data can take a few seconds)");
+                    }
+                    Step::Done(msg) => {
+                        ui.label(msg.as_str());
+                        if ui.button("close").clicked() { close = true; }
+                    }
+                });
+        }
+        if let Some(j) = send {
+            let _ = self.jobs.send(j);
+        }
+        if close {
+            self.report = None;
+        }
+    }
+
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new(&self.title).color(BLUE).size(22.0).strong());
         ui.label(RichText::new(&self.sub).color(BLUE));
