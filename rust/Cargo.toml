@@ -1,6 +1,6 @@
 [package]
 name = "openlogi"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Open-source settings tool for Logitech G mice"
