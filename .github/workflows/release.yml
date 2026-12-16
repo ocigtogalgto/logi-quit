@@ -1,0 +1,79 @@
+name: release
+
+# Tag push (v*): test, build, publish the release right away (D23).
+# Manual run: same build, uploaded as a test download only, nothing published.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Report webhook must be set for releases
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          OPENLOGI_REPORT_WEBHOOK: ${{ secrets.OPENLOGI_REPORT_WEBHOOK }}
+        run: |
+          if (-not $env:OPENLOGI_REPORT_WEBHOOK) { throw "Add the OPENLOGI_REPORT_WEBHOOK secret before tagging a release." }
+
+      - name: Version must match the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path rust/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "rust/Cargo.toml says $v but the tag is ${{ github.ref_name }}" }
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --release
+
+      - name: Build
+        working-directory: rust
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          OPENLOGI_REPORT_WEBHOOK: ${{ secrets.OPENLOGI_REPORT_WEBHOOK }}
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        env:
+          OPENLOGI_REPORT_WEBHOOK: ${{ secrets.OPENLOGI_REPORT_WEBHOOK }}
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item rust/target/release/openlogi.exe dist/OpenLogi.exe
+          $bat = [IO.File]::ReadAllText("report/Report.bat")
+          if ($env:OPENLOGI_REPORT_WEBHOOK) { $bat = $bat.Replace("__OPENLOGI_REPORT_WEBHOOK__", $env:OPENLOGI_REPORT_WEBHOOK) }
+          $bat = $bat.Replace("`r`n", "`n").Replace("`n", "`r`n")
+          [IO.File]::WriteAllText("dist/Report.bat", $bat, (New-Object System.Text.UTF8Encoding($false)))
+          $he = (Get-FileHash dist/OpenLogi.exe -Algorithm SHA256).Hash.ToLower()
+          $hb = (Get-FileHash dist/Report.bat -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$he  OpenLogi.exe`n$hb  Report.bat`n")
+          $notes = [IO.File]::ReadAllText(".github/release-notes.md").Replace("__SHA_EXE__", $he).Replace("__SHA_BAT__", $hb)
+          [IO.File]::WriteAllText("dist/notes.md", $notes)
+
+      - name: Upload test build (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openlogi-test-build
+          path: |
+            dist/OpenLogi.exe
+            dist/Report.bat
+            dist/SHA256SUMS.txt
+
+      - name: Publish release (tag pushes)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/OpenLogi.exe dist/Report.bat dist/SHA256SUMS.txt --title "Open Logi ${{ github.ref_name }}" --notes-file dist/notes.md
