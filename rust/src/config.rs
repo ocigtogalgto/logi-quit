@@ -4,14 +4,14 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
-    pub dpi_stages: Vec<u16>,
-    pub active_stage: usize,
+    /// last stages typed for each mouse, used only when its profile can't be read
+    pub stages: std::collections::HashMap<String, Vec<u16>>,
     pub mouse: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { dpi_stages: vec![400, 800, 1600, 3200, 6400], active_stage: 1, mouse: None }
+        Config { stages: Default::default(), mouse: None }
     }
 }
 
@@ -23,8 +23,9 @@ pub fn dir() -> PathBuf {
 pub fn load() -> Config {
     let p = dir().join("settings-rs.json");
     let mut c: Config = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    c.dpi_stages.resize(5, 800);
-    c.active_stage = c.active_stage.min(4);
+    for v in c.stages.values_mut() {
+        v.resize(5, 0);
+    }
     c
 }
 

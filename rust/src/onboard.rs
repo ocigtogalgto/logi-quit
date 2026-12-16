@@ -183,6 +183,24 @@ impl Action {
     }
 }
 
+/// DPI stages from a profile sector, 0 = empty slot
+pub fn parse_stages(format: u8, d: &[u8]) -> Vec<u16> {
+    (0..5)
+        .map(|i| {
+            if format >= 6 {
+                let o = 4 + 5 * i;
+                u16::from_le_bytes([d[o], d[o + 1]])
+            } else {
+                let o = 3 + 2 * i;
+                match u16::from_le_bytes([d[o], d[o + 1]]) {
+                    0xFFFF => 0,
+                    v => v,
+                }
+            }
+        })
+        .collect()
+}
+
 pub struct Onboard<'a> {
     h: &'a Hidpp,
     pub memory: u8,
@@ -411,6 +429,16 @@ impl<'a> Onboard<'a> {
         })
     }
 
+    /// DPI stages of the active profile, 0 = empty slot
+    pub fn read_stages(&self) -> Res<Vec<u16>> {
+        self.layout()?;
+        let d = self.read_sector(self.active_sector()?)?;
+        if !crc_ok(&d) {
+            return err(3, "profile checksum is wrong");
+        }
+        Ok(parse_stages(self.format, &d))
+    }
+
     /// format 8: 5 x (X le16, Y le16, LOD) at 4 (mouse always starts on stage 1);
     /// formats 1-5: 5 x le16 at 3, start stage in byte 1
     pub fn set_stages(&self, dpis: &[u16], active: usize, lod: Option<u8>) -> Res<u16> {
@@ -457,6 +485,15 @@ impl<'a> Onboard<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stages() {
+        // Superstrike factory profile (format 8) and G502 X PLUS profile (format 5), from real dumps
+        let f8 = [3u8, 3, 0, 0, 0x20, 3, 0x20, 3, 2, 0xb0, 4, 0xb0, 4, 2, 0x40, 6, 0x40, 6, 2, 0x60, 9, 0x60, 9, 2, 0x80, 0x0c, 0x80, 0x0c, 2, 0, 0, 0];
+        assert_eq!(parse_stages(8, &f8), vec![800, 1200, 1600, 2400, 3200]);
+        let f5 = [1u8, 2, 0, 0x20, 3, 0xb0, 4, 0x40, 6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(parse_stages(5, &f5), vec![800, 1200, 1600, 0, 0]);
+    }
+
     #[test]
     fn crc_and_codes() {
         assert_eq!(parse_keys("ctrl+shift+m"), Ok((3, 0x10)));

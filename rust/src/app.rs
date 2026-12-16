@@ -25,6 +25,7 @@ enum Job {
 enum Msg {
     Device { name: String, link: String, fw: String, dmin: u16, dmax: u16, rates: Vec<u32>, lod: bool, hits: Option<(u8, u8, u8)> },
     Mice(Vec<String>, String),
+    Stages { stages: Vec<u16>, from_mouse: bool, note: Option<String> },
     State { battery: Option<(u8, String)>, dpi: Option<u16>, rate: Option<u32>, mode: Option<u8>, lod: Option<u8> },
     Buttons(Result<(Vec<Action>, Vec<String>), String>),
     Hits(Vec<(u8, u8, u8)>),
@@ -106,9 +107,29 @@ impl Worker {
             hits: if m.has_hits() { m.hits_caps().ok() } else { None },
         });
         self.mouse = Some(m);
+        self.read_stages();
         self.read_buttons();
         self.read_hits();
         self.refresh(false)
+    }
+
+    fn key(&self) -> String {
+        self.mouse.as_ref().map(|m| m.name()).unwrap_or_default()
+    }
+
+    fn read_stages(&self) {
+        let m = match &self.mouse { Some(m) => m, None => return };
+        match Onboard::new(&m.h).and_then(|ob| ob.read_stages()) {
+            Ok(v) => self.post(Msg::Stages { stages: v, from_mouse: true, note: None }),
+            Err(e) => {
+                let v = self.cfg.stages.get(&self.key()).cloned().unwrap_or_default();
+                self.post(Msg::Stages {
+                    stages: v,
+                    from_mouse: false,
+                    note: Some(format!("can't read the stages saved on this mouse ({e}), so they can't be saved to it")),
+                });
+            }
+        }
     }
 
     fn read_buttons(&self) {
@@ -158,9 +179,10 @@ impl Worker {
                 let caps = m.dpi_caps()?;
                 let s: Vec<u16> = stages.iter().map(|d| if *d == 0 { 0 } else { caps.snap(*d) }).collect();
                 Onboard::new(&m.h)?.set_stages(&s, active, None)?;
-                self.cfg.dpi_stages = stages;
-                self.cfg.active_stage = active;
+                let k = self.key();
+                self.cfg.stages.insert(k, stages);
                 config::save(&self.cfg);
+                self.read_stages();
                 self.refresh(false)?;
                 self.toast("dpi stages saved to the mouse");
             }
@@ -217,6 +239,8 @@ pub struct App {
     battery: Option<(u8, String)>,
     dpi_now: Option<u16>,
     stages: Vec<String>,
+    stages_from_mouse: bool,
+    stages_note: Option<String>,
     active: usize,
     rates: Vec<u32>,
     rate: Option<u32>,
@@ -284,8 +308,10 @@ impl App {
         std::thread::spawn(move || w.run(jrx));
         App {
             jobs: jtx, rx: mrx,
-            stages: cfg.dpi_stages.iter().map(|d| d.to_string()).collect(),
-            active: cfg.active_stage, cfg,
+            stages: vec![String::new(); 5],
+            stages_from_mouse: false,
+            stages_note: Some("waiting for the mouse".into()),
+            active: 0, cfg,
             connected: false, title: "looking for your mouse...".into(), sub: String::new(),
             mice: vec![], current: String::new(), battery: None, dpi_now: None,
             rates: vec![], rate: None, lod_ok: false, lod: None, hits_caps: None, hits: vec![],
@@ -312,6 +338,19 @@ impl App {
                     self.lod_ok = lod;
                     self.hits_caps = hits;
                     self.toast = "connected".into();
+                }
+                Msg::Stages { stages, from_mouse, note } => {
+                    self.stages = (0..5).map(|i| match stages.get(i) {
+                        Some(d) if *d > 0 => d.to_string(),
+                        _ => String::new(),
+                    }).collect();
+                    self.stages_from_mouse = from_mouse;
+                    self.stages_note = note;
+                    if let Some(d) = self.dpi_now {
+                        if let Some(i) = self.stages.iter().position(|s| s.trim() == d.to_string()) {
+                            self.active = i;
+                        }
+                    }
                 }
                 Msg::Mice(n, c) => {
                     self.mice = n;
@@ -425,6 +464,9 @@ impl App {
 
         head(ui, "dpi");
         ui.label(match self.dpi_now { Some(d) => format!("current: {d} dpi"), None => "current: -".into() });
+        if let Some(n) = &self.stages_note {
+            ui.label(n);
+        }
         ui.horizontal(|ui| {
             for i in 0..5 {
                 ui.vertical(|ui| {
@@ -444,9 +486,14 @@ impl App {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("save stages to mouse").clicked() {
-                match self.stages.iter().map(|s| s.trim().parse::<u16>()).collect::<Result<Vec<_>, _>>() {
-                    Ok(v) => { let a = self.active; self.send(Job::SaveStages(v, a)); }
+            let save = ui.add_enabled(self.stages_from_mouse, egui::Button::new("save stages to mouse"));
+            if save.clicked() {
+                let parsed: Result<Vec<u16>, _> = self.stages.iter()
+                    .map(|s| if s.trim().is_empty() { Ok(0) } else { s.trim().parse::<u16>() })
+                    .collect();
+                match parsed {
+                    Ok(v) if v.iter().any(|d| *d > 0) => { let a = self.active; self.send(Job::SaveStages(v, a)); }
+                    Ok(_) => self.toast = "enter at least one dpi stage".into(),
                     Err(_) => self.toast = "dpi stages must be numbers".into(),
                 }
             }
