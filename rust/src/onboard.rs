@@ -345,14 +345,77 @@ impl<'a> Onboard<'a> {
             self.reload(sector)?;
             return Ok(sector);
         }
-        crate::config::backup(sector, &old, tag);
-        self.write_raw(sector, &new)?;
-        if self.read_sector(sector)? != new {
-            self.write_raw(sector, &old)?;
-            return err(4, "write did not verify; original profile restored");
+        let model = self.model_key();
+        crate::config::backup(&model, sector, &old, tag);
+        if let Err(e) = self.write_verified(sector, &new) {
+            return match self.write_verified(sector, &old) {
+                Ok(()) => {
+                    let _ = self.reload(sector);
+                    err(6, format!("save failed ({e}); your previous settings were put back"))
+                }
+                Err(_) => {
+                    crate::config::set_pending(&model, sector, &old);
+                    err(6, format!("save failed ({e}) and your previous settings couldn't be put back yet. \
+                                   they will be restored when the mouse reconnects, or use 'restore backup'"))
+                }
+            };
         }
         self.reload(sector)?;
         Ok(sector)
+    }
+
+    /// Write a sector and read it back; up to 3 attempts.
+    pub fn write_verified(&self, sector: u16, data: &[u8]) -> Res<()> {
+        let mut last = crate::hid::Error::NoReply;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            match self.write_raw(sector, data).and_then(|_| self.read_sector(sector)) {
+                Ok(back) if back == data => return Ok(()),
+                Ok(_) => last = crate::hid::Error::Hidpp(4, "write did not verify".into()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Identifies the mouse model for backups: its model ids from feature 0x0003.
+    pub fn model_key(&self) -> String {
+        match self.h.call(0x0003, 0, &[]) {
+            Ok(r) => {
+                let ids: Vec<String> = [7usize, 9, 11]
+                    .iter()
+                    .map(|i| ((r[*i] as u16) << 8) | r[i + 1] as u16)
+                    .filter(|m| *m != 0)
+                    .map(|m| format!("{m:04x}"))
+                    .collect();
+                if ids.is_empty() { "unknown".into() } else { ids.join("-") }
+            }
+            Err(_) => "unknown".into(),
+        }
+    }
+
+    /// Write a saved copy of a profile back, checking it first.
+    pub fn restore(&self, sector: u16, data: &[u8]) -> Res<()> {
+        let (off, _) = self.layout()?;
+        if data.len() != self.sector_size || !crc_ok(data) {
+            return err(3, "that backup is damaged, nothing written");
+        }
+        if !self.directory()?.iter().any(|(s, _)| *s == sector) || sector < 1 || sector >= self.sectors.min(0x100) {
+            return err(3, "that backup is for a profile slot this mouse doesn't have");
+        }
+        for i in 0..self.buttons {
+            let r = &data[off + 4 * i..off + 4 * i + 4];
+            if !(r[0] >> 4 == 8 || r[0] >> 4 == 9 || r == [0xFF; 4]) {
+                return err(3, "that backup doesn't look like a profile for this mouse");
+            }
+        }
+        let cur = self.read_sector(sector)?;
+        let model = self.model_key();
+        crate::config::backup(&model, sector, &cur, "before-restore");
+        self.write_verified(sector, data)?;
+        self.reload(sector)
     }
 
     pub fn read_buttons(&self) -> Res<Vec<Action>> {

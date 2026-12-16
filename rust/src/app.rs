@@ -20,6 +20,7 @@ enum Job {
     SetMode(u8),
     SaveButtons(Vec<(usize, Action)>),
     Switch(String),
+    Restore(std::path::PathBuf),
 }
 
 enum Msg {
@@ -30,6 +31,7 @@ enum Msg {
     Buttons(Result<(Vec<Action>, Vec<String>), String>),
     Hits(Vec<(u8, u8, u8)>),
     Toast(String),
+    Backups(Vec<(std::path::PathBuf, String)>),
     Gone(String),
 }
 
@@ -107,7 +109,9 @@ impl Worker {
             hits: if m.has_hits() { m.hits_caps().ok() } else { None },
         });
         self.mouse = Some(m);
+        self.finish_interrupted_save();
         self.read_stages();
+        self.list_backups();
         self.read_buttons();
         self.read_hits();
         self.refresh(false)
@@ -130,6 +134,28 @@ impl Worker {
                 });
             }
         }
+    }
+
+    fn finish_interrupted_save(&self) {
+        let m = match &self.mouse { Some(m) => m, None => return };
+        let ob = match Onboard::new(&m.h) { Ok(o) => o, Err(_) => return };
+        let model = ob.model_key();
+        if let Some((sector, data)) = config::pending(&model) {
+            match ob.restore(sector, &data) {
+                Ok(()) => {
+                    config::clear_pending(&model);
+                    self.toast("a save was interrupted earlier; your previous settings were put back");
+                }
+                Err(e) => self.toast(format!("couldn't finish restoring after an interrupted save: {e}. try 'restore backup'")),
+            }
+        }
+    }
+
+    fn list_backups(&self) {
+        let m = match &self.mouse { Some(m) => m, None => return };
+        let model = match Onboard::new(&m.h) { Ok(o) => o.model_key(), Err(_) => return };
+        let v = config::backups(&model).into_iter().map(|b| (b.path, b.label)).collect();
+        self.post(Msg::Backups(v));
     }
 
     fn read_buttons(&self) {
@@ -161,6 +187,22 @@ impl Worker {
     }
 
     fn job(&mut self, job: Job) -> Result<(), Error> {
+        if let Job::Restore(path) = job {
+            let m = match &self.mouse { Some(m) => m, None => { self.toast("mouse not connected"); return Ok(()) } };
+            let ob = Onboard::new(&m.h)?;
+            let b = config::backups(&ob.model_key()).into_iter().find(|b| b.path == path);
+            match b {
+                Some(b) => {
+                    ob.restore(b.sector, &b.data)?;
+                    self.toast(format!("restored the backup from {}", b.label));
+                }
+                None => self.toast("that backup is gone"),
+            }
+            self.read_stages();
+            self.read_buttons();
+            self.list_backups();
+            return self.refresh(false);
+        }
         if let Job::Switch(name) = job {
             self.cfg.mouse = Some(name);
             config::save(&self.cfg);
@@ -185,11 +227,13 @@ impl Worker {
                 self.read_stages();
                 self.refresh(false)?;
                 self.toast("dpi stages saved to the mouse");
+                self.list_backups();
             }
             Job::SetLod(l) => {
                 m.set_lod(l)?;
                 self.refresh(false)?;
                 self.toast(format!("lift-off distance set to {}", LOD_NAMES[l as usize]));
+                self.list_backups();
             }
             Job::SaveHits(v) => {
                 for (b, (a, r, h)) in v.iter().enumerate() {
@@ -202,6 +246,7 @@ impl Worker {
                 let got = m.set_rate(hz)?;
                 self.refresh(false)?;
                 self.toast(format!("polling rate set to {got} hz"));
+                self.list_backups();
             }
             Job::SetMode(mode) => {
                 m.set_mode(mode)?;
@@ -213,8 +258,9 @@ impl Worker {
                 self.read_buttons();
                 self.refresh(false)?;
                 self.toast("buttons saved to the mouse");
+                self.list_backups();
             }
-            Job::Switch(_) => {}
+            Job::Switch(_) | Job::Restore(_) => {}
         }
         Ok(())
     }
@@ -252,6 +298,8 @@ pub struct App {
     buttons_err: Option<String>,
     mode: Option<u8>,
     toast: String,
+    backups: Vec<(std::path::PathBuf, String)>,
+    backup_pick: usize,
 }
 
 fn choices() -> Vec<String> {
@@ -316,6 +364,7 @@ impl App {
             mice: vec![], current: String::new(), battery: None, dpi_now: None,
             rates: vec![], rate: None, lod_ok: false, lod: None, hits_caps: None, hits: vec![],
             buttons: vec![], buttons_err: None, mode: None, toast: String::new(),
+            backups: vec![], backup_pick: 0,
         }
     }
 
@@ -393,6 +442,10 @@ impl App {
                     self.buttons_err = Some(e);
                 }
                 Msg::Hits(v) => self.hits = v,
+                Msg::Backups(v) => {
+                    self.backups = v;
+                    self.backup_pick = 0;
+                }
                 Msg::Toast(t) => self.toast = t.to_lowercase(),
                 Msg::Gone(t) => {
                     self.connected = false;
@@ -597,6 +650,27 @@ impl App {
         if mode != before {
             self.mode = Some(mode);
             self.send(Job::SetMode(mode));
+        }
+
+        head(ui, "backups");
+        if self.backups.is_empty() {
+            ui.label("no backups yet. one is made automatically before every save to the mouse");
+        } else {
+            ui.horizontal(|ui| {
+                let pick = self.backup_pick.min(self.backups.len() - 1);
+                let mut sel = pick;
+                egui::ComboBox::from_id_salt("backups").width(260.0).selected_text(self.backups[pick].1.clone()).show_ui(ui, |ui| {
+                    for (i, (_, label)) in self.backups.iter().enumerate() {
+                        ui.selectable_value(&mut sel, i, label);
+                    }
+                });
+                self.backup_pick = sel;
+                if ui.button("restore backup").clicked() {
+                    let p = self.backups[sel].0.clone();
+                    self.toast = "restoring... don't unplug it".into();
+                    self.send(Job::Restore(p));
+                }
+            });
         }
     }
 }
