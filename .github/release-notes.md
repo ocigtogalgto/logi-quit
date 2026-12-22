@@ -1,4 +1,5 @@
-Update to v0.1.0: **lift-off distance now saves and shows correctly** (not yet confirmed on every mouse, tell me if it still fails).
+Update to v0.1.0: **lift-off distance fixed**. The levels were numbered one too low: "low" did nothing,
+"medium" set low, "high" set medium, and the real high couldn't be picked. If you changed lift-off in v0.1.0, set it again.
 One portable file, no installer, no Python.
 
 Open Logi works with Logitech G mice. It is not affiliated with or endorsed by Logitech.

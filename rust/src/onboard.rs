@@ -535,16 +535,6 @@ impl<'a> Onboard<'a> {
         })
     }
 
-    /// Lift-off distance stored in the active profile (format 8 only).
-    pub fn profile_lod(&self) -> Res<Option<u8>> {
-        if self.format < 6 {
-            return Ok(None);
-        }
-        self.layout()?;
-        let d = self.read_sector(self.active_sector()?)?;
-        Ok(d.get(8).copied())
-    }
-
     pub fn set_lod(&self, lod: u8) -> Res<u16> {
         self.patch("lod", &mut |b| {
             for i in 0..5 {

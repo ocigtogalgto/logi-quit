@@ -19,7 +19,8 @@ F_REPORT_RATE = 0x8060
 F_EXT_REPORT_RATE = 0x8061
 F_ONBOARD_PROFILES = 0x8100
 F_ANALOG_BUTTONS = 0x1B0C
-LOD_NAMES = {0: "low", 1: "medium", 2: "high"}
+# 0 = not set, the mouse then falls back to medium (seen on the PRO X2 SUPERSTRIKE)
+LOD_NAMES = {1: "low", 2: "medium", 3: "high"}
 
 FEATURE_NAMES = {
     0x0000: "Root", 0x0001: "Feature set", 0x0003: "Firmware info",

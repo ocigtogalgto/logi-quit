@@ -1,5 +1,5 @@
 use crate::config::{self, Config};
-use crate::device::{Mouse, LOD_NAMES, MODE_HOST, MODE_ONBOARD};
+use crate::device::{lod_name, Mouse, LODS, MODE_HOST, MODE_ONBOARD};
 use crate::hid::Error;
 use crate::onboard::{parse_keys, Action, Onboard, FUNCTIONS, MEDIA, MOUSE};
 use eframe::egui::{self, Color32, RichText};
@@ -251,7 +251,7 @@ impl Worker {
             Job::SetLod(l) => {
                 m.set_lod(l)?;
                 self.refresh(false)?;
-                self.toast(format!("lift-off distance set to {}", LOD_NAMES[l as usize]));
+                self.toast(format!("lift-off distance set to {}", lod_name(l)));
                 self.list_backups();
             }
             Job::SaveHits(v) => {
@@ -687,13 +687,14 @@ impl App {
             if self.lod_ok {
                 ui.add_space(12.0);
                 ui.label("lift-off distance");
-                let mut l = self.lod.unwrap_or(2);
-                egui::ComboBox::from_id_salt("lod").selected_text(LOD_NAMES[l.min(2) as usize]).show_ui(ui, |ui| {
-                    for (i, n) in LOD_NAMES.iter().enumerate() {
-                        ui.selectable_value(&mut l, i as u8, *n);
+                let old = self.lod.unwrap_or(0);
+                let mut l = old;
+                egui::ComboBox::from_id_salt("lod").selected_text(lod_name(l)).show_ui(ui, |ui| {
+                    for (v, n) in LODS {
+                        ui.selectable_value(&mut l, v, n);
                     }
                 });
-                if Some(l) != self.lod && self.lod.is_some() {
+                if l != old {
                     self.lod = Some(l);
                     self.send(Job::SetLod(l));
                 }
