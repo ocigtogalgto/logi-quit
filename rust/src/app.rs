@@ -378,6 +378,7 @@ impl App {
         v.extreme_bg_color = BLACK;
         v.override_text_color = Some(WHITE);
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
+            w.rounding = egui::Rounding::ZERO;
             w.bg_fill = BLACK;
             w.weak_bg_fill = BLACK;
             w.bg_stroke = egui::Stroke::new(1.0_f32, WHITE);
@@ -386,6 +387,8 @@ impl App {
         v.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.0_f32, BLACK);
         v.selection.bg_fill = WHITE;
         v.selection.stroke = egui::Stroke::new(1.0_f32, BLACK);
+        v.window_rounding = egui::Rounding::ZERO;
+        v.menu_rounding = egui::Rounding::ZERO;
         ctx.set_visuals(v);
         let cfg = config::load();
         let (jtx, jrx) = channel();
