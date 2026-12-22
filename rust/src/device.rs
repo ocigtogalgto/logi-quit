@@ -220,6 +220,15 @@ impl Mouse {
         if !self.lod_supported() {
             return None;
         }
+        if let Ok(ob) = Onboard::new(&self.h) {
+            if ob.format >= 6 {
+                if let Ok(Some(v)) = ob.profile_lod() {
+                    if v <= 2 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
         self.h.call(F_EXT_DPI, 5, &[0]).ok().map(|r| r[9])
     }
 
@@ -227,16 +236,22 @@ impl Mouse {
         if lod > 2 || !self.lod_supported() {
             return err(9, "lift-off distance can't be changed on this device");
         }
-        match Onboard::new(&self.h) {
-            Ok(ob) if ob.format >= 6 && ob.layout().is_ok() => {
+        let mut saved = false;
+        if let Ok(ob) = Onboard::new(&self.h) {
+            if ob.format >= 6 && ob.layout().is_ok() {
                 ob.set_lod(lod)?;
-            }
-            _ => {
-                let c = self.h.call(F_EXT_DPI, 5, &[0])?;
-                self.h.call(F_EXT_DPI, 6, &[0, c[1], c[2], c[5], c[6], lod])?;
+                saved = ob.profile_lod().ok().flatten() == Some(lod);
             }
         }
-        if self.get_lod() != Some(lod) {
+        // also set it live, so it takes effect without a reconnect (best effort for saved profiles)
+        let live = self.h.call(F_EXT_DPI, 5, &[0]).and_then(|c| {
+            self.h.call(F_EXT_DPI, 6, &[0, c[1], c[2], c[5], c[6], lod])
+        });
+        if live.is_err() && !saved {
+            live?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if !saved && self.get_lod() != Some(lod) {
             return err(5, "the mouse did not take the new lift-off distance");
         }
         Ok(())
