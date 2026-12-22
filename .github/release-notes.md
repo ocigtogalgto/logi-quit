@@ -1,4 +1,5 @@
-First public release. One portable file, no installer, no Python.
+Update to v0.1.0: **lift-off distance now saves and shows correctly** (not yet confirmed on every mouse, tell me if it still fails).
+One portable file, no installer, no Python.
 
 Open Logi works with Logitech G mice. It is not affiliated with or endorsed by Logitech.
 

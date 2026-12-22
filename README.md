@@ -51,7 +51,7 @@ G903, G102 / G103 / G203, G305, MX518 (2019).
 **Not possible:** mice on the basic "Wireless Receiver" (USB id c542), such as cheap
 office mice. That receiver has no settings channel at all.
 
-## Known issue in v0.1.0
+## Known issue
 
 Clicking a DPI stage switches the mouse to **software mode**. In software mode the
 settings saved on the mouse (buttons, polling rate, lift-off, HITS) pause until you
