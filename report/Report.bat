@@ -707,9 +707,10 @@ Write-Host ' no profile names, no files.'
 $withData = (Ask ' include it? (Y/N)' 'yn') -eq 'y'
 
 $logPath = $null
-$logs = Join-Path $env:APPDATA 'LogiQuit\logs'
-if (Test-Path $logs) {
-    $newest = Get-ChildItem $logs -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+# the app saves its crash log next to the .exe, usually the same folder as this file
+$here = Split-Path $env:OL_SELF
+if ($here) {
+    $newest = Get-ChildItem -LiteralPath $here -Filter 'logiquit-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest) {
         if ((Ask (' also attach the newest logi quit crash log (' + $newest.Name + ')? (Y/N)') 'yn') -eq 'y') { $logPath = $newest.FullName }
     }
@@ -736,27 +737,32 @@ if ($logPath) { Write-Host '   - the newest crash log' }
 Write-Host ' it goes to the logi quit developer''s discord channel. don''t include passwords or personal details.'
 $go = (Ask ' send it? Y to send, N to only save it' 'yn') -eq 'y'
 
-$dir = Join-Path $env:APPDATA 'LogiQuit\reports'
-try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { $dir = $env:TEMP }
-$stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
-$saved = Join-Path $dir ("report-$stamp.txt")
-$n = 2
-while (Test-Path $saved) { $saved = Join-Path $dir ("report-$stamp-$n.txt"); $n++ }
-$all = "== description ==`n$text`n"
-if ($data) { $all += "`n== device data ==`n$data`n" }
-if ($logPath) { $all += "`n== crash log ==`n" + [IO.File]::ReadAllText($logPath) + "`n" }
-[IO.File]::WriteAllText($saved, $all, (New-Object System.Text.UTF8Encoding($false)))
+# only a report that isn't sent is kept, next to this file
+function Save-Report {
+    $all = "== description ==`n$text`n"
+    if ($data) { $all += "`n== device data ==`n$data`n" }
+    if ($logPath) { $all += "`n== crash log ==`n" + [IO.File]::ReadAllText($logPath) + "`n" }
+    $stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
+    foreach ($dir in $here, $env:TEMP) {
+        try {
+            $file = Join-Path $dir "logiquit-report-$stamp.txt"
+            [IO.File]::WriteAllText($file, $all, (New-Object System.Text.UTF8Encoding($false)))
+            return $file
+        } catch { }
+    }
+    return 'nowhere, the file could not be written'
+}
 
 if (-not $go) {
     Write-Host ''
-    Write-Host (' not sent. your report is saved at: ' + $saved)
+    Write-Host (' not sent. your report is saved at: ' + (Save-Report))
     Write-Host (' you can post it at: ' + $issues)
     return
 }
 if ($webhook -notlike 'https://discord.com/api/webhooks/*') {
     Write-Host ''
     Write-Host ' sending is not set up in this copy (download Report.bat from the releases page).'
-    Write-Host (' your report is saved at: ' + $saved)
+    Write-Host (' your report is saved at: ' + (Save-Report))
     Write-Host (' you can post it at: ' + $issues)
     return
 }
@@ -795,7 +801,6 @@ try {
     if ($resp.IsSuccessStatusCode) {
         Write-Host ''
         Write-Host ' sent. thank you!'
-        Write-Host (' a copy is saved at: ' + $saved)
         return
     } elseif ($code -eq 404 -or $code -eq 401) { $why = 'the report address has changed (this copy is out of date)' }
     elseif ($code -eq 429) { $why = 'too many reports are being sent right now' }
@@ -808,5 +813,5 @@ try {
 }
 Write-Host ''
 Write-Host (' could not send: ' + $why + '.')
-Write-Host (' your report is saved at: ' + $saved)
+Write-Host (' your report is saved at: ' + (Save-Report))
 Write-Host (' you can try again later, or post it at: ' + $issues)

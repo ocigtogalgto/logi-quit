@@ -1,8 +1,8 @@
-use crate::config::{self, Backup, Change};
 use crate::device::ident;
 use crate::hid::{err, Error, Hidpp, Res};
 use crate::macros::{self, Macro, Support};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard};
 
 pub const F_ONBOARD: u16 = 0x8100;
 
@@ -240,6 +240,26 @@ pub fn is_empty(d: &[u8]) -> bool {
     d.iter().all(|b| *b == 0) || d[..d.len() - 2].iter().all(|b| *b == 0xFF)
 }
 
+/// One sector a save is about to change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub sector: u16,
+    pub old: Vec<u8>,
+    pub new: Vec<u8>,
+}
+
+/// Saves that were cut off because the mouse went away, by mouse. They are undone when it comes
+/// back. Only in memory: nothing is kept on the PC.
+pub static UNFINISHED: Mutex<BTreeMap<String, Vec<Change>>> = Mutex::new(BTreeMap::new());
+
+fn unfinished() -> MutexGuard<'static, BTreeMap<String, Vec<Change>>> {
+    UNFINISHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The profile the mouse left the factory with. It is read-only and in the mouse itself, so it is
+/// always the right one for that model.
+const FACTORY: u16 = 0x0101;
+
 /// What to write to undo a change. The mouse refuses a sector without a good checksum, so an empty
 /// one becomes FF + checksum; one that was already damaged can't go back, so the change is finished.
 fn undone(c: &Change) -> Vec<u8> {
@@ -395,13 +415,13 @@ impl<'a> Onboard<'a> {
         recs.iter().all(|r| matches!(r[0], 0 | 1 | 0x10 | 0x11 | 0x20 | 0x80..=0x9F) || **r == [0xFF; 4]) && recs.iter().any(|r| matches!(r[0] >> 4, 8 | 9))
     }
 
-    /// Read the active profile, change it, write it back with a backup, verify, roll back on failure.
-    pub fn patch(&self, tag: &str, f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), String>) -> Res<u16> {
+    /// Read the active profile, change it, write it back, verify, roll back on failure.
+    pub fn patch(&self, f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), String>) -> Res<u16> {
         let (sector, old) = self.read_active()?;
         let mut new = old.clone();
         f(&mut new).map_err(|e| Error::Hidpp(3, e))?;
         with_crc(&mut new);
-        self.commit(tag, vec![Change { sector, old, new }])?;
+        self.commit(vec![Change { sector, old, new }])?;
         Ok(sector)
     }
 
@@ -414,7 +434,7 @@ impl<'a> Onboard<'a> {
         }
         let old = self.read_sector(sector)?;
         if old.len() != self.sector_size || !crc_ok(&old) {
-            return err(3, "the profile on the mouse is damaged (wrong checksum). use 'restore backup'");
+            return err(3, "the profile on the mouse is damaged (wrong checksum). use 'reset to factory settings'");
         }
         if !self.known_buttons(&old) {
             return err(3, "profile layout not recognised, nothing written");
@@ -422,39 +442,29 @@ impl<'a> Onboard<'a> {
         Ok((sector, old))
     }
 
-    /// Write sectors in order (the profile last) as one step: backup first, then a note on disk
-    /// so a cut-off save can be repaired, then write, verify, and put everything back on failure.
-    fn commit(&self, tag: &str, changes: Vec<Change>) -> Res<()> {
-        let profile = changes.last().expect("a save has a profile").clone();
+    /// Write sectors in order (the profile last) as one step: write, verify, and put everything back
+    /// on failure, now or when the mouse comes back.
+    fn commit(&self, changes: Vec<Change>) -> Res<()> {
+        let sector = changes.last().expect("a save has a profile").sector;
         let todo: Vec<Change> = changes.into_iter().filter(|c| c.old != c.new).collect();
-        let (model, unit) = self.key()?;
-        if !todo.is_empty() {
-            let mut extra = self.macro_sectors(&profile.old)?;
-            extra.extend(todo.iter().filter(|c| c.sector != profile.sector).map(|c| (c.sector, c.old.clone())));
-            let disk = |e: std::io::Error| Error::Hidpp(3, format!("couldn't write the backup file ({}), so the mouse wasn't touched", e.kind()));
-            config::backup(&model, self.format, profile.sector, &profile.old, &extra, tag).map_err(disk)?;
-            if let Some(u) = &unit {
-                config::set_pending(u, &todo).map_err(disk)?;
-            }
-            for c in &todo {
-                if let Err(e) = self.write_verified(c.sector, &c.new) {
-                    return match self.put_back(&todo) {
-                        Ok(()) => {
-                            unit.iter().for_each(|u| config::clear_pending(u));
-                            let _ = self.reload(profile.sector);
-                            err(6, format!("{e}. your previous settings were put back"))
-                        }
-                        Err(_) => err(6, format!("{e}. your previous settings couldn't be put back yet: {}", if unit.is_some() {
-                            "that happens when the mouse reconnects, or use 'restore backup'"
-                        } else {
-                            "use 'restore backup'"
-                        })),
-                    };
+        let unit = self.unit()?;
+        for c in &todo {
+            if let Err(e) = self.write_verified(c.sector, &c.new) {
+                if self.put_back(&todo).is_ok() {
+                    let _ = self.reload(sector);
+                    return err(6, format!("{e}. your previous settings were put back"));
                 }
+                return err(6, format!("{e}. your previous settings couldn't be put back yet: {}", match unit {
+                    Some(u) => {
+                        unfinished().insert(u, todo.clone());
+                        "leave the app open, that happens when the mouse reconnects"
+                    }
+                    None => "use 'reset to factory settings' when the mouse is back",
+                }));
             }
-            unit.iter().for_each(|u| config::clear_pending(u));
         }
-        match self.reload(profile.sector) {
+        unit.iter().for_each(|u| drop(unfinished().remove(u)));
+        match self.reload(sector) {
             Err(e) if !todo.is_empty() => err(6, format!("it is stored, but the mouse didn't start using it ({e}). turn the mouse off and on")),
             r => r,
         }
@@ -470,15 +480,11 @@ impl<'a> Onboard<'a> {
         Ok(())
     }
 
-    /// Finish or undo a save that was cut off (mouse gone, app closed, power lost).
+    /// Undo a save that was cut off because the mouse went away.
     /// Returns true if something had to be put back.
     pub fn repair(&self) -> Res<bool> {
-        let Some(unit) = self.key()?.1 else { return Ok(false) };
-        let Some(changes) = config::pending(&unit) else { return Ok(false) };
-        if changes.is_empty() || changes.iter().any(|c| c.old.len() != self.sector_size || c.sector < 1 || c.sector >= self.sectors.min(0x100)) {
-            config::clear_pending(&unit);
-            return Ok(false);
-        }
+        let Some(unit) = self.unit()? else { return Ok(false) };
+        let Some(changes) = unfinished().get(&unit).cloned() else { return Ok(false) };
         let mut now = Vec::new();
         for c in &changes {
             now.push(self.read_sector(c.sector)?);
@@ -493,7 +499,7 @@ impl<'a> Onboard<'a> {
             self.reload(changes.last().unwrap().sector)?;
             fixed = !undo.is_empty();
         }
-        config::clear_pending(&unit);
+        unfinished().remove(&unit);
         Ok(fixed)
     }
 
@@ -513,17 +519,9 @@ impl<'a> Onboard<'a> {
         Err(last)
     }
 
-    /// Names for the files on disk: the model for backups, this one mouse for an unfinished save
-    /// (None if the mouse doesn't say which one it is).
-    pub fn key(&self) -> Res<(String, Option<String>)> {
-        Ok(match ident(self.h)? {
-            Some((ids, unit)) if !ids.is_empty() => {
-                let model = ids.iter().map(|m| format!("{m:04x}")).collect::<Vec<_>>().join("-");
-                let one = (unit != 0).then(|| format!("{model}-{unit:08x}"));
-                (model, one)
-            }
-            _ => ("unknown".into(), None),
-        })
+    /// Name for this one mouse, None if it doesn't say which one it is.
+    fn unit(&self) -> Res<Option<String>> {
+        Ok(ident(self.h)?.filter(|(ids, unit)| !ids.is_empty() && *unit != 0).map(|(ids, unit)| format!("{ids:04x?} {unit:08x}")))
     }
 
     /// Button records of a profile, both layers.
@@ -533,34 +531,13 @@ impl<'a> Onboard<'a> {
         [main, shift].iter().flat_map(|o| (0..n).map(move |i| o + 4 * i)).filter_map(|o| macros::pointer(&d[o..o + 4])).collect()
     }
 
-    /// The macro sectors a profile uses, with their contents.
-    fn macro_sectors(&self, profile: &[u8]) -> Res<Vec<(u16, Vec<u8>)>> {
-        let mut used = BTreeSet::new();
-        for p in self.pointers(profile) {
-            macros::sectors_used(&mut |s| self.read_sector(s), p, &mut used)?;
-        }
-        let mut out = Vec::new();
-        for s in used {
-            match self.read_sector(s) {
-                Ok(d) => out.push((s, d)),
-                Err(Error::Hidpp(..)) => {} // points outside the mouse's memory
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(out)
-    }
-
     /// Sectors no macro may be written to: the directory, every profile, and every macro a profile
-    /// uses. `skip`: a profile that is about to be replaced, its macros don't count.
-    /// The bool is false if some macro couldn't be followed, so the list may be incomplete.
-    fn used_sectors(&self, skip: Option<u16>) -> Res<(BTreeSet<u16>, bool)> {
+    /// uses. The bool is false if some macro couldn't be followed, so the list may be incomplete.
+    fn used_sectors(&self) -> Res<(BTreeSet<u16>, bool)> {
         let dir = self.directory()?;
         let mut used: BTreeSet<u16> = (0..=self.profiles).chain(dir.iter().map(|(s, _)| *s)).collect();
         let mut sure = true;
         for (s, _) in dir {
-            if Some(s) == skip {
-                continue;
-            }
             let d = match self.read_sector(s) {
                 Ok(d) => d,
                 Err(Error::Hidpp(2, _)) => continue, // never written (seen on the G305)
@@ -576,7 +553,7 @@ impl<'a> Onboard<'a> {
     /// `need` sectors for new macros, with what is in them now: empty ones first, then ones that
     /// hold a macro no button uses any more.
     fn free_sectors(&self, need: usize) -> Res<Vec<(u16, Vec<u8>)>> {
-        let (used, sure) = self.used_sectors(None)?;
+        let (used, sure) = self.used_sectors()?;
         let (mut empty, mut old) = (Vec::new(), Vec::new());
         for s in (1..self.sectors.min(0x100)).filter(|s| !used.contains(s)) {
             if empty.len() == need {
@@ -601,46 +578,18 @@ impl<'a> Onboard<'a> {
         Ok(empty)
     }
 
-    /// Write a backup back, with the macros it used, checking everything first.
-    pub fn restore(&self, b: &Backup) -> Res<()> {
+    /// Replace the active profile with the factory one. Also works when the active one is damaged.
+    /// Returns the new profile.
+    pub fn factory_reset(&self) -> Res<Vec<u8>> {
         self.layout()?;
-        if b.data.len() != self.sector_size || !crc_ok(&b.data) {
-            return err(3, "that backup is damaged, nothing written");
+        let sector = self.active_sector()?;
+        let mut new = self.read_sector(FACTORY)?;
+        if !self.known_buttons(&new) || parse_stages(self.format, &new).iter().all(|d| *d == 0) {
+            return err(3, "this mouse's factory settings couldn't be read, nothing written");
         }
-        if b.format != 0 && b.format != self.format {
-            return err(3, "that backup is from a different kind of mouse, nothing written");
-        }
-        if !self.directory()?.iter().any(|(s, _)| *s == b.sector) || b.sector < 1 || b.sector >= self.sectors.min(0x100) {
-            return err(3, "that backup is for a profile slot this mouse doesn't have");
-        }
-        if !self.known_buttons(&b.data) {
-            return err(3, "that backup doesn't look like a profile for this mouse");
-        }
-        let mut need = BTreeSet::new();
-        for p in self.pointers(&b.data) {
-            macros::sectors_used(&mut macros::from_list(&b.extra), p, &mut need)?;
-        }
-        let mut changes = Vec::new();
-        let mut used = None;
-        for (s, d) in b.extra.iter().filter(|(s, _)| need.contains(s)) {
-            if d.len() != self.sector_size || !crc_ok(d) || *s < 1 || *s >= self.sectors.min(0x100) {
-                return err(3, "a macro in that backup is damaged, nothing written");
-            }
-            let old = self.read_sector(*s)?;
-            if old == *d {
-                continue;
-            }
-            if used.is_none() {
-                used = Some(self.used_sectors(Some(b.sector))?);
-            }
-            let (taken, sure) = used.as_ref().unwrap();
-            if taken.contains(s) || !sure {
-                return err(3, "another profile now uses the place of a macro in that backup, nothing written");
-            }
-            changes.push(Change { sector: *s, old, new: d.clone() });
-        }
-        changes.push(Change { sector: b.sector, old: self.read_sector(b.sector)?, new: b.data.clone() });
-        self.commit("before-restore", changes)
+        with_crc(&mut new); // the mouse's own copy has no checksum
+        self.commit(vec![Change { sector, old: self.read_sector(sector)?, new: new.clone() }])?;
+        Ok(new)
     }
 
     pub fn read_buttons(&self) -> Res<Vec<Action>> {
@@ -651,7 +600,7 @@ impl<'a> Onboard<'a> {
 
     pub fn button_names(&self) -> Vec<String> {
         let off = self.layout().map(|l| l.0).unwrap_or(32);
-        let rom = self.read_sector(0x0101).unwrap_or_default();
+        let rom = self.read_sector(FACTORY).unwrap_or_default();
         (0..self.buttons)
             .map(|i| {
                 if rom.len() >= off + 4 * i + 4 {
@@ -699,7 +648,7 @@ impl<'a> Onboard<'a> {
         }
         with_crc(&mut new);
         changes.push(Change { sector, old, new });
-        self.commit("buttons", changes)?;
+        self.commit(changes)?;
         Ok(sector)
     }
 
@@ -707,7 +656,7 @@ impl<'a> Onboard<'a> {
     /// and loads them when the mouse starts: G-Lite (MIT, 584433c) docs/superstrike.md line 33;
     /// matches our own dump of a PRO X2 SUPERSTRIKE (tests/superstrike_sectors.json).
     pub fn set_hits(&self, v: [u8; 6]) -> Res<u16> {
-        self.patch("hits", &mut |b| {
+        self.patch(&mut |b| {
             let now = &b[0x26..0x2C];
             if now.chunks(3).any(|c| !(1..=10).contains(&(c[0] >> 2)) || c[0] & 3 != 0 || c[1] & 2 != 0 || c[1] >> 2 > 5 || c[2] & 3 != 0 || c[2] >> 2 > 5) {
                 return Err("the hits settings in the profile look odd, nothing written".into());
@@ -756,7 +705,7 @@ impl<'a> Onboard<'a> {
     pub fn set_rate(&self, hz: u32) -> Res<u16> {
         let byte = self.rate_byte(hz);
         let at = self.rate_at();
-        self.patch("rate", &mut |b| {
+        self.patch(&mut |b| {
             if b[at] > 8 {
                 return Err(format!("unexpected rate byte {:#x}", b[at]));
             }
@@ -797,7 +746,7 @@ impl<'a> Onboard<'a> {
         // stage used while the sniper button is held; libratbag calls it switched_dpi
         let shift_at = if fmt8 { 3 } else { 2 };
         let format = self.format;
-        self.patch("dpi", &mut |b| {
+        self.patch(&mut |b| {
             let sniper = parse_stages(format, b).get(b[shift_at] as usize).copied().filter(|d| *d > 0);
             for i in 0..5 {
                 let v = list.get(i).copied().unwrap_or(0);
@@ -821,7 +770,7 @@ impl<'a> Onboard<'a> {
     }
 
     pub fn set_lod(&self, lod: u8) -> Res<u16> {
-        self.patch("lod", &mut |b| {
+        self.patch(&mut |b| {
             for i in 0..5 {
                 b[4 + 5 * i + 4] = lod;
             }
@@ -840,6 +789,21 @@ mod tests {
         assert_eq!(parse_stages(8, &f8), vec![800, 1200, 1600, 2400, 3200]);
         let f5 = [1u8, 2, 0, 0x20, 3, 0xb0, 4, 0x40, 6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         assert_eq!(parse_stages(5, &f5), vec![800, 1200, 1600, 0, 0]);
+    }
+
+    /// On a real Superstrike the unused profiles are exactly the factory one plus a checksum,
+    /// which is what a reset writes.
+    #[test]
+    fn factory_copy_of_a_real_mouse() {
+        let t = include_str!("../../tests/superstrike_sectors.json");
+        let get = |n: &str| -> Vec<u8> {
+            let h = t.split(&format!("\"{n}\": \"")).nth(1).unwrap().split('"').next().unwrap();
+            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        };
+        let mut rom = get("0101");
+        assert!(!crc_ok(&rom));
+        with_crc(&mut rom);
+        assert_eq!(rom, get("0002"));
     }
 
     #[test]

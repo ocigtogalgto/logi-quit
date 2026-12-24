@@ -1,4 +1,3 @@
-use crate::config::{self, Config};
 use crate::device::{lod_name, Mouse, LODS, MODE_HOST, MODE_ONBOARD};
 use crate::hid::Error;
 use crate::macros::{self, Macro, Step as MacroStep, Support};
@@ -24,7 +23,7 @@ enum Job {
     SetRate(u32),
     SetMode(u8),
     SaveButtons(Vec<(usize, Assign)>),
-    Restore(std::path::PathBuf),
+    Reset,
     Switch(String),
     /// look for mice again
     Refresh,
@@ -37,7 +36,7 @@ impl Job {
         match self {
             Job::SaveStages(..) | Job::SaveHits(_) | Job::SaveButtons(_) => Some("not saved"),
             Job::SetDpi(..) | Job::SetLod(_) | Job::SetRate(_) | Job::SetMode(_) => Some("not changed"),
-            Job::Restore(_) => Some("not restored"),
+            Job::Reset => Some("not reset"),
             Job::Switch(_) | Job::Refresh | Job::SendReport { .. } => None,
         }
     }
@@ -72,8 +71,7 @@ enum Msg {
     Toast(String),
     /// stays until the user does something else
     Problem(String),
-    Backups(Vec<(std::path::PathBuf, String)>),
-    ReportDone(Result<Option<std::path::PathBuf>, (String, Option<std::path::PathBuf>)>, Option<String>),
+    ReportDone(Result<(), (String, Option<std::path::PathBuf>)>, Option<String>),
     Gone(String),
 }
 
@@ -83,7 +81,6 @@ struct Worker {
     mouse: Option<Mouse>,
     /// the mouse on screen, also while it is asleep
     last: Option<(String, String)>,
-    cfg: Config,
 }
 
 impl Worker {
@@ -190,16 +187,10 @@ impl Worker {
                 return Err(Error::Io(format!("{name} is asleep or off - move it to wake it, or pick another mouse")));
             }
         }
-        // files from before v0.1.3 have the name instead of the id
-        let saved = self.cfg.mouse.as_ref().and_then(|w| at(w).or_else(|| list.iter().position(|(_, n)| n == w)));
-        let i = i.or(saved).unwrap_or(0);
+        let i = i.unwrap_or(0);
         let (id, name) = list[i].clone();
         self.post(Msg::Mice(list, id.clone()));
         let mut m = mice.into_iter().nth(i).unwrap();
-        if pick.as_ref() == Some(&id) {
-            self.cfg.mouse = Some(id.clone());
-            config::save(&self.cfg);
-        }
         self.last = Some((id.clone(), name.clone()));
         let caps = m.dpi_caps().ok();
         self.post(Msg::Device {
@@ -215,14 +206,9 @@ impl Worker {
         self.mouse = Some(m);
         self.finish_interrupted_save();
         self.read_stages(false)?;
-        self.list_backups();
         self.read_buttons(false)?;
         self.read_hits(false);
         self.refresh()
-    }
-
-    fn key(&self) -> String {
-        self.mouse.as_ref().map(|m| m.name()).unwrap_or_default()
     }
 
     fn read_stages(&self, saved: bool) -> Result<(), Error> {
@@ -230,15 +216,12 @@ impl Worker {
         match Onboard::new(&m.h).and_then(|ob| ob.read_stages()) {
             Ok(v) => self.post(Msg::Stages { stages: v, from_mouse: true, note: None, saved }),
             Err(e) if !matches!(e, Error::Hidpp(..)) => return Err(e), // gone again; what is on screen stays
-            Err(e) => {
-                let v = self.cfg.stages.get(&self.key()).cloned().unwrap_or_default();
-                self.post(Msg::Stages {
-                    stages: v,
-                    from_mouse: false,
-                    note: Some(format!("can't read the stages saved on this mouse ({e}), so they can't be saved to it")),
-                    saved,
-                });
-            }
+            Err(e) => self.post(Msg::Stages {
+                stages: vec![],
+                from_mouse: false,
+                note: Some(format!("can't read the stages saved on this mouse ({e}), so they can't be saved to it")),
+                saved,
+            }),
         }
         Ok(())
     }
@@ -249,15 +232,8 @@ impl Worker {
             Ok(true) => self.post(Msg::Problem("a save was cut off earlier; your previous settings were put back".into())),
             Ok(false) => {}
             Err(Error::Hidpp(9, _)) => {} // no onboard memory
-            Err(e) => self.post(Msg::Problem(format!("couldn't repair a save that was cut off: {e}. try 'restore backup'"))),
+            Err(e) => self.post(Msg::Problem(format!("couldn't repair a save that was cut off: {e}. try 'reset to factory settings'"))),
         }
-    }
-
-    fn list_backups(&self) {
-        let m = match &self.mouse { Some(m) => m, None => return };
-        let model = match Onboard::new(&m.h).and_then(|o| o.key()) { Ok((model, _)) => model, Err(_) => return };
-        let v = config::backups(&model).into_iter().map(|b| (b.path, b.label)).collect();
-        self.post(Msg::Backups(v));
     }
 
     fn read_buttons(&self, saved: bool) -> Result<(), Error> {
@@ -334,11 +310,8 @@ impl Worker {
         // sending can take a minute; saving to the mouse shouldn't have to wait for it
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let saved = crate::report::save(&r).ok();
-            let res = match crate::report::send(&r) {
-                Ok(()) => Ok(saved),
-                Err(e) => Err((e, saved)),
-            };
+            // only a report that couldn't be sent is kept, so the text isn't lost
+            let res = crate::report::send(&r).map_err(|e| (e, crate::report::save(&r).ok()));
             let _ = tx.send(Msg::ReportDone(res, missing));
             ctx.request_repaint();
         });
@@ -386,9 +359,6 @@ impl Worker {
                 let caps = m.dpi_caps()?;
                 let s: Vec<u16> = stages.iter().map(|d| if *d == 0 { 0 } else { caps.snap(*d) }).collect();
                 Onboard::new(&m.h)?.set_stages(&s, active, None)?;
-                let k = self.key();
-                self.cfg.stages.insert(k, stages);
-                config::save(&self.cfg);
                 let _ = self.read_stages(true);
                 self.refresh()?;
                 self.toast("dpi stages saved to the mouse");
@@ -421,25 +391,16 @@ impl Worker {
                 self.refresh()?;
                 self.toast("buttons saved to the mouse");
             }
-            Job::Restore(path) => {
-                let ob = Onboard::new(&m.h)?;
-                let b = config::backups(&ob.key()?.0).into_iter().find(|b| b.path == path);
-                let text = match b {
-                    Some(b) => {
-                        ob.restore(&b)?;
-                        format!("restored the backup from {}", b.label)
-                    }
-                    None => "that backup is gone".into(),
-                };
+            Job::Reset => {
+                m.factory_reset()?;
                 let _ = self.read_stages(true);
                 let _ = self.read_buttons(true);
                 self.read_hits(true);
                 self.refresh()?;
-                self.toast(text);
+                self.toast("the mouse is back to its factory settings");
             }
             Job::Switch(_) | Job::Refresh | Job::SendReport { .. } => {}
         }
-        self.list_backups();
         Ok(())
     }
 }
@@ -524,8 +485,8 @@ pub struct App {
     toast: String,
     /// the message is about something that went wrong; "connected" must not replace it
     problem: bool,
-    backups: Vec<(std::path::PathBuf, String)>,
-    backup_pick: usize,
+    /// "reset to factory settings" was pressed, waiting for yes or cancel
+    confirm_reset: bool,
     report: Option<ReportUi>,
 }
 
@@ -591,7 +552,7 @@ impl App {
         ctx.set_visuals_of(egui::Theme::Dark, v);
         let (jtx, jrx) = channel();
         let (mtx, mrx) = channel();
-        let w = Worker { tx: mtx, ctx: ctx.clone(), mouse: None, last: None, cfg: config::load() };
+        let w = Worker { tx: mtx, ctx: ctx.clone(), mouse: None, last: None };
         let worker = std::thread::spawn(move || w.run(jrx));
         let mut app = App {
             jobs: Some(jtx), worker: Some(worker), rx: mrx,
@@ -601,7 +562,7 @@ impl App {
             rates: vec![], rate: None, lod_ok: false, lod: None, hits_caps: None, hits: vec![], hits_edited: false,
             buttons: vec![], buttons_err: None, macro_support: Support::No, macro_room: 0, macro_note: None, macro_ui: None,
             mode: None, toast: String::new(), problem: false,
-            backups: vec![], backup_pick: 0, report: None,
+            confirm_reset: false, report: None,
         };
         app.clear();
         app
@@ -632,8 +593,7 @@ impl App {
         self.buttons_err = None;
         self.macro_ui = None;
         self.macro_note = None;
-        self.backups.clear();
-        self.backup_pick = 0;
+        self.confirm_reset = false;
     }
 
     fn say(&mut self, text: impl Into<String>, problem: bool) {
@@ -734,8 +694,7 @@ impl App {
                 Msg::ReportDone(r, missing) => {
                     if let Some(ui) = &mut self.report {
                         let mut text = match r {
-                            Ok(Some(p)) => format!("sent. thank you!\n\na copy is saved at:\n{}", p.display()),
-                            Ok(None) => "sent. thank you!\n\na copy couldn't be saved on this pc.".into(),
+                            Ok(()) => "sent. thank you!".to_string(),
                             Err((e, Some(p))) => format!(
                                 "couldn't send: {e}.\n\nyour report is saved at:\n{}\n\nyou can try again later, or post it at:\n{}",
                                 p.display(), crate::report::ISSUES_URL),
@@ -746,10 +705,6 @@ impl App {
                         }
                         ui.step = Step::Done(text);
                     }
-                }
-                Msg::Backups(v) => {
-                    self.backups = v;
-                    self.backup_pick = 0;
                 }
                 Msg::Toast(t) => self.say(t.to_lowercase(), false),
                 Msg::Problem(t) => self.say(t.to_lowercase(), true),
@@ -1244,24 +1199,22 @@ impl App {
             }
         }
 
-        head(ui, "backups");
-        if self.backups.is_empty() {
-            ui.label("no backups yet. one is made automatically before every save to the mouse");
+        head(ui, "factory settings");
+        if !self.confirm_reset {
+            if ui.button("reset to factory settings").clicked() {
+                self.confirm_reset = true;
+            }
         } else {
+            ui.label("this replaces the settings the mouse is using now: dpi, polling rate, buttons, macros and the rest. it can't be undone.");
             ui.horizontal(|ui| {
-                let pick = self.backup_pick.min(self.backups.len() - 1);
-                let mut sel = pick;
-                egui::ComboBox::from_id_salt("backups").width(260.0).selected_text(self.backups[pick].1.clone()).show_ui(ui, |ui| {
-                    for (i, (_, label)) in self.backups.iter().enumerate() {
-                        ui.selectable_value(&mut sel, i, label);
+                if ui.button("yes, reset").clicked() {
+                    self.confirm_reset = false;
+                    if self.send(Job::Reset) {
+                        self.say("resetting... don't unplug the mouse", false);
                     }
-                });
-                self.backup_pick = sel;
-                if ui.button("restore backup").clicked() {
-                    let p = self.backups[sel].0.clone();
-                    if self.send(Job::Restore(p)) {
-                        self.say("restoring... don't unplug the mouse", false);
-                    }
+                }
+                if ui.button("cancel").clicked() {
+                    self.confirm_reset = false;
                 }
             });
         }

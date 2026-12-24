@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
-mod config;
 mod crash;
 mod device;
+mod files;
 #[cfg(any(test, feature = "fake"))]
 mod fake;
 mod hid;
@@ -21,7 +21,6 @@ const GL_ERROR: &str = "LOGIQUIT_GL_ERROR";
 
 fn main() {
     crash::install_panic_hook();
-    config::copy_from_old_name();
     if std::env::args().any(|a| a == SOFTWARE) {
         if let Err(e) = software::run() {
             let gl = std::env::var(GL_ERROR).map(|g| format!("\n\nwith the graphics card: {g}")).unwrap_or_default();

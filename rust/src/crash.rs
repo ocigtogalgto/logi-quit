@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 const TITLE: &str = "logi quit";
+const LOG: &str = "logiquit-";
 
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -35,22 +36,20 @@ pub fn report(what: &str) {
     }
 }
 
-pub fn logs_dir() -> PathBuf {
-    crate::config::dir().join("logs")
-}
-
 /// Newest log file, for the report tool to offer.
 pub fn newest_log() -> Option<PathBuf> {
-    let logs = std::fs::read_dir(logs_dir()).ok()?.flatten().map(|e| e.path());
+    let logs = std::fs::read_dir(crate::files::dir()).ok()?.flatten().map(|e| e.path()).filter(|p| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        n.starts_with(LOG) && n.ends_with(".log")
+    });
     logs.max_by_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()))
 }
 
 fn write_log(what: &str) -> std::io::Result<PathBuf> {
-    let dir = logs_dir();
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut s = String::new();
     s.push_str(&format!("logi quit {}\n", env!("CARGO_PKG_VERSION")));
-    s.push_str(&format!("time: {}\n", crate::config::fmt_time(t)));
+    s.push_str(&format!("time: {}\n", crate::files::fmt_time(t)));
     s.push_str(&format!("windows: {}\n", windows_version()));
     s.push_str(&format!("problem: {what}\n\nlogitech devices (usb ids only):\n"));
     match crate::hid::enumerate() {
@@ -63,7 +62,7 @@ fn write_log(what: &str) -> std::io::Result<PathBuf> {
         Ok(_) => s.push_str("  none found\n"),
         Err(e) => s.push_str(&format!("  couldn't list: {e}\n")),
     }
-    crate::config::write_new(&dir, &format!("logiquit-{}", crate::config::stamp()), "log", &s)
+    crate::files::keep(&format!("{LOG}{}", crate::files::stamp()), "log", &s)
 }
 
 #[cfg(windows)]

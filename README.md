@@ -31,9 +31,10 @@ on the release page. In PowerShell: `Get-FileHash LogiQuit.exe`.
 - HITS on the PRO X2 SUPERSTRIKE: actuation point, rapid trigger (0 = off) and click haptics
 - Onboard memory or software mode
 - Several mice and receivers at once, with a mouse picker
-- A backup of the mouse's profile before every save, and a "restore backup" list.
-  A save that gets cut off is put back the next time the mouse connects. If the backup can't be
-  written, nothing is saved to the mouse.
+- One button that puts the mouse back to its factory settings
+- Keeps nothing on your PC: your settings are in the mouse, and every mouse carries its own copy of
+  its factory settings. If the mouse drops out during a save, the old settings are put back when it
+  reconnects, as long as the app stays open.
 
 ## Mice
 
@@ -46,8 +47,8 @@ on the release page. In PowerShell: `Get-FileHash LogiQuit.exe`.
 
 **Should work.** These use the same profile formats as the tested ones, according to
 [libratbag](https://github.com/libratbag/libratbag)'s device data. Reading settings
-should work. Saving to the mouse hasn't been tested on them yet; a backup is made
-first. Full list: [docs/devices.md](docs/devices.md).
+should work. Saving to the mouse hasn't been tested on them yet.
+Full list: [docs/devices.md](docs/devices.md).
 
 G502 X / X PLUS / X Wireless, G502 Hero, G502 Proteus, G604, G Pro Wireless,
 PRO X Superlight (first one), G Pro, G303, G302, G402, G403, G603, G703, G705, G900,
@@ -102,15 +103,12 @@ Reports go to the developer's Discord channel. Don't include passwords or person
 If the app crashes, it offers to write a log file and shows exactly where it saved it.
 You can attach that log to a report.
 
-## Where things are kept
+## Files
 
-`%APPDATA%\LogiQuit\`:
-- `backups\` holds a copy of the mouse's profile from before each save
-- `logs\` holds crash logs
-- `reports\` holds a copy of each report
-- `settings-rs.json` holds the app's own settings
-
-Settings and backups from Open Logi are copied over from `%APPDATA%\OpenLogi\`.
+The app doesn't use AppData, the registry or any other place on your PC. The only files it can make
+are next to the `.exe` (or in the temp folder if Windows blocks that): a crash log if you say yes to
+one, and a report that couldn't be sent.
+Older versions (Open Logi) kept backups in `%APPDATA%\OpenLogi\`; you can delete that folder.
 
 ## Build it yourself
 

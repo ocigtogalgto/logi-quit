@@ -335,6 +335,18 @@ impl Mouse {
         Ok(saved)
     }
 
+    /// Everything saved on the mouse back to how it left the factory, and used right away.
+    pub fn factory_reset(&self) -> Res<()> {
+        let ob = Onboard::new(&self.h)?;
+        let p = ob.factory_reset()?;
+        if ob.format == 8 && self.has_hits() {
+            for (b, v) in p[0x26..0x2C].chunks(3).enumerate() {
+                self.h.call(F_HITS, 1, &[b as u8, v[0], v[1], v[2]])?;
+            }
+        }
+        Ok(())
+    }
+
     fn set_hits(&self, button: u8, a: u8, rt: u8, hp: u8) -> Res<()> {
         let b = hits_bytes(a, rt, hp);
         self.h.call(F_HITS, 1, &[button, b[0], b[1], b[2]])?;

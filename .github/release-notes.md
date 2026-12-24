@@ -1,4 +1,8 @@
-**Open Logi is now called Logi Quit.** Your settings and backups are copied over when you start it.
+**Open Logi is now called Logi Quit.**
+
+**Backups are gone, there is one "reset to factory settings" button instead.** It uses the copy of the factory settings
+that is built into the mouse. The app no longer keeps anything on your PC, so you can delete `%APPDATA%\OpenLogi`
+(that also deletes the old backups).
 
 **New: macros stored in the mouse.** Pick "macro..." for a button. For now on mice where other projects have confirmed
 it: G502 HERO, G502 LIGHTSPEED, G PRO Wireless (keys, clicks, waits, once or while held) and PRO X Superlight 2 (keys and
@@ -10,7 +14,6 @@ waits, once). Not on the PRO X2 SUPERSTRIKE yet. Not tested on a real mouse with
 - After a save that was cut off, an old profile can't replace newer settings any more, or land on another mouse
 - With two mice, a save can't go to the wrong one; two mice of the same model can both be picked
 - Closing the window waits until a save is finished
-- Nothing is saved to the mouse if the backup couldn't be written
 - A macro or an unusual key on one button no longer stops everything else from being saved
 - HITS settings are stored in the mouse's profile, so they should stay after turning the mouse off
 - An empty DPI box no longer makes the wrong stage the first one
@@ -37,7 +40,7 @@ Click **More info**, then **Run anyway**. Close G HUB before using Logi Quit.
 - Every button: mouse buttons, key combos, media keys, DPI and profile functions, macros
 - HITS on the PRO X2 SUPERSTRIKE: actuation, rapid trigger (0 = off), haptics
 - Several mice and receivers at once
-- A backup before every save, automatic rollback if a save gets cut off, and a "restore backup" list
+- Reset to factory settings, and automatic rollback if a save gets cut off
 - A crash message that can write a log file and tells you where it is
 
 Earlier versions were tested on the PRO X2 SUPERSTRIKE and PRO X Superlight 2. Other Logitech G mice should work;

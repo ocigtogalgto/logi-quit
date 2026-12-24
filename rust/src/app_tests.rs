@@ -3,7 +3,7 @@
 use super::*;
 use crate::fake::{self, dev, devs, world, Dev};
 use crate::macros::{Kind, Step as S};
-use crate::onboard::{crc_ok, is_empty, parse_stages, with_crc};
+use crate::onboard::{crc_ok, is_empty, parse_stages, with_crc, Change, UNFINISHED};
 use crate::software::Canvas;
 use eframe::egui::*;
 
@@ -42,7 +42,7 @@ struct W(Worker, Receiver<Msg>);
 impl W {
     fn new() -> W {
         let (tx, rx) = channel();
-        let mut w = Worker { tx, ctx: Context::default(), mouse: None, last: None, cfg: config::load() };
+        let mut w = Worker { tx, ctx: Context::default(), mouse: None, last: None };
         w.connect(None).unwrap();
         W(w, rx)
     }
@@ -65,12 +65,8 @@ impl W {
     fn save(&mut self, s: &[u16]) -> String {
         self.run(Job::SaveStages(s.to_vec(), 0))
     }
-    fn backups(&self) -> Vec<config::Backup> {
-        config::backups(&Onboard::new(&self.0.mouse.as_ref().unwrap().h).unwrap().key().unwrap().0)
-    }
-    fn restore(&mut self, i: usize) -> String {
-        let p = self.backups()[i].path.clone();
-        self.run(Job::Restore(p))
+    fn reset(&mut self) -> String {
+        self.run(Job::Reset)
     }
     fn put_macro(&mut self, button: usize, m: Macro) -> String {
         self.run(Job::SaveButtons(vec![(button, Assign::NewMacro(m))]))
@@ -93,7 +89,7 @@ fn cut_off_save_never_undoes_a_later_one() {
     devs()[0].die_after = Some(3);
     w.save(&[400]);
     wake(0);
-    assert!(w.restore(0).contains("restored the backup"));
+    assert!(w.reset().contains("factory settings"));
     assert_eq!(w.save(&[3200, 6400]), "dpi stages saved to the mouse");
     assert_eq!(w.reconnect(), "");
     assert_eq!(stages(0), [3200, 6400]);
@@ -117,66 +113,94 @@ fn cut_off_save_is_only_repaired_on_the_same_mouse() {
 }
 
 #[test]
-fn a_finished_save_is_not_undone_after_a_crash() {
+fn good_data_on_the_mouse_is_never_undone() {
     let _w = world(two());
     let mut w = W::new();
     w.save(&[400, 900]);
-    // the note on disk is still there because the app was killed right after writing
     let old = fake::profile(2, &[800, 1600, 3200]);
-    config::set_pending("4f02-00000001", &[config::Change { sector: 1, old: old.clone(), new: sector(0, 1) }]).unwrap();
+    let left_over = |new: Vec<u8>| UNFINISHED.lock().unwrap().insert("[4f02] 00000001".into(), vec![Change { sector: 1, old: old.clone(), new }]);
+    left_over(sector(0, 1)); // the save was finished after all
     assert_eq!(w.reconnect(), "");
     assert_eq!(stages(0), [400, 900]);
-    assert!(config::pending("4f02-00000001").is_none());
-    // somebody else (G HUB) saved good data since: keep it
-    config::set_pending("4f02-00000001", &[config::Change { sector: 1, old, new: fake::profile(2, &[123]) }]).unwrap();
+    assert!(UNFINISHED.lock().unwrap().is_empty());
+    left_over(fake::profile(2, &[123])); // somebody else (G HUB) saved good data since
     assert_eq!(w.reconnect(), "");
     assert_eq!(stages(0), [400, 900]);
+    assert!(UNFINISHED.lock().unwrap().is_empty());
 }
 
 #[test]
-fn cut_off_restore_is_repaired_too() {
+fn factory_reset() {
+    for format in [2u8, 5, 7, 8] {
+        let _w = world(vec![dev("ALPHA", 1, format, &[400, 900])]);
+        let mut factory = fake::profile(format, &[800, 1600]);
+        with_crc(&mut factory);
+        let mut w = W::new();
+        w.run(Job::SaveButtons(vec![(3, Assign::Action(Action::Disabled))]));
+        if format == 8 {
+            w.run(Job::SaveHits(vec![(3, 0, 1), (4, 1, 2)]));
+        }
+        w.run(Job::SetMode(MODE_HOST));
+        let others: Vec<_> = (2..16).map(|s| sector(0, s)).collect();
+        assert_eq!(w.reset(), "the mouse is back to its factory settings");
+        assert_eq!(sector(0, 1), factory, "format {format}");
+        assert_eq!((2..16).map(|s| sector(0, s)).collect::<Vec<_>>(), others); // other slots are left alone
+        assert_eq!(devs()[0].mode, MODE_ONBOARD);
+        if format == 8 {
+            assert_eq!(devs()[0].hits, Some([[0x14, 0x08, 0x0C]; 2]));
+        }
+        // a damaged profile is what it is there for
+        devs()[0].mem.get_mut(&1).unwrap()[100] ^= 1;
+        assert!(w.save(&[500]).contains("use 'reset to factory settings'"));
+        assert_eq!(w.reset(), "the mouse is back to its factory settings");
+        assert_eq!(sector(0, 1), factory);
+        // no usable factory copy: nothing is written
+        w.save(&[500]);
+        devs()[0].mem.insert(0x101, vec![0xFF; fake::SIZE]);
+        let (before, n) = (sector(0, 1), devs()[0].writes.len());
+        assert!(w.reset().contains("couldn't be read, nothing written"));
+        devs()[0].mem.remove(&0x101);
+        assert!(w.reset().starts_with("not reset:"));
+        assert_eq!((sector(0, 1), devs()[0].writes.len()), (before, n));
+    }
+}
+
+#[test]
+fn cut_off_reset_is_repaired_too() {
     let _w = world(two());
     let mut w = W::new();
     w.save(&[400]);
     devs()[0].die_after = Some(3);
-    assert!(w.restore(0).starts_with("not restored:"));
+    assert!(w.reset().starts_with("not reset:"));
     assert!(!crc_ok(&sector(0, 1)));
     wake(0);
     assert!(w.reconnect().contains("put back"));
     assert_eq!(stages(0), [400]);
-    // also when the profile was already damaged before: then the restore is finished
-    sector(0, 1);
+    // also when the profile was already damaged before: then the reset is finished
     devs()[0].mem.get_mut(&1).unwrap()[100] ^= 1;
     devs()[0].die_after = Some(3);
-    w.restore(1);
+    w.reset();
     wake(0);
     w.reconnect();
-    assert!(crc_ok(&sector(0, 1)));
-    assert_eq!(stages(0), [800, 1600, 3200]);
+    assert_eq!(stages(0), [800, 1600]);
 }
 
 #[test]
-fn no_backup_no_save() {
+fn nothing_is_kept_on_the_pc() {
+    let list = || std::fs::read_dir(crate::files::dir()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("logiquit-") && !n.to_string_lossy().contains("logiquit-test")).count();
+    let before = list();
     let _w = world(two());
     let mut w = W::new();
-    std::fs::write(config::dir(), "a file where the folder should be").unwrap();
-    let said = w.save(&[400]);
-    assert!(said.contains("couldn't write the backup"), "{said}");
-    assert_eq!(stages(0), [800, 1600, 3200]);
-    assert!(devs()[0].writes.is_empty());
-}
-
-#[test]
-fn quick_saves_keep_every_backup() {
-    let _w = world(two());
-    let mut w = W::new();
-    for d in [400, 500, 600] {
-        w.save(&[d]);
-    }
-    let all: Vec<u16> = w.backups().iter().map(|b| parse_stages(2, &b.data)[0]).collect();
-    assert_eq!(all, [500, 400, 800]);
-    std::fs::write(config::dir().join("backups/junk.json"), "{\"model\":\"4f02\",\"sector\":1,\"data\":\"a\u{e9}1\"}").unwrap();
-    assert_eq!(w.backups().len(), 3);
+    let beta = Worker::find().unwrap().1[1].0.clone();
+    w.save(&[400]);
+    devs()[0].die_after = Some(3);
+    w.save(&[500]);
+    wake(0);
+    w.reconnect();
+    w.reset();
+    w.run(Job::Switch(beta));
+    assert_eq!(std::fs::read_dir(std::env::var("APPDATA").unwrap()).unwrap().count(), 0);
+    assert_eq!(list(), before);
 }
 
 #[test]
@@ -263,16 +287,14 @@ fn a_mouse_without_a_number() {
     let _w = world(vec![d]);
     let mut w = W::new();
     assert_eq!(w.save(&[400]), "dpi stages saved to the mouse");
-    // no note for an automatic repair, it couldn't be told which mouse it belongs to
+    // no automatic repair, it couldn't be told which mouse it belongs to
     devs()[0].die_after = Some(3);
-    assert!(w.save(&[500]).ends_with("use 'restore backup'"));
+    assert!(w.save(&[500]).ends_with("use 'reset to factory settings' when the mouse is back"));
     wake(0);
     w.0.last.as_mut().unwrap().0 = "c547-9-1".into(); // plugged in somewhere else
     w.reconnect();
-    assert!(w.restore(0).contains("restored"));
-    assert_eq!(stages(0), [400]);
-    std::fs::write(config::dir().join("unfinished-save-x.json"), "[]").unwrap();
-    assert_eq!(config::pending("x"), Some(vec![]));
+    assert!(w.reset().contains("factory settings"));
+    assert_eq!(stages(0), [800, 1600]);
 }
 
 #[test]
@@ -426,32 +448,6 @@ fn cut_off_macro_save_leaves_the_old_macro_working() {
         assert!(is_empty(&sector(0, 4)), "{at}");
         assert_eq!(w.put_macro(3, tap("b")), "buttons saved to the mouse", "{at}");
     }
-}
-
-#[test]
-fn restore_brings_the_macro_back() {
-    let _w = world(vec![dev("ALPHA", 1, 2, &[800])]);
-    let mut w = W::new();
-    w.put_macro(3, tap("a"));
-    let (p, m) = (sector(0, 1), sector(0, 3));
-    w.save(&[400]); // this backup holds the macro
-    // another macro took its place since
-    let mut b = tap("z").sector(fake::SIZE, Support::Full).unwrap();
-    devs()[0].mem.insert(3, b.clone());
-    assert!(w.restore(0).contains("restored"));
-    assert_eq!((sector(0, 1), sector(0, 3)), (p, m));
-    // but not if another profile uses that place now
-    with_crc(&mut b);
-    {
-        let mut g = devs();
-        g[0].mem.insert(3, b.clone());
-        let q = g[0].mem.get_mut(&2).unwrap();
-        q[32..36].copy_from_slice(&[0, 3, 0, 0]);
-        with_crc(q);
-    }
-    let i = w.backups().iter().position(|x| x.label.contains("dpi")).unwrap();
-    assert!(w.restore(i).contains("another profile now uses"));
-    assert_eq!(sector(0, 3), b);
 }
 
 // ---- with the window ----
@@ -654,7 +650,25 @@ fn closing_the_window_finishes_the_save() {
     drop(h);
     assert_eq!(stages(0), [4000, 1600, 3200]);
     assert!(crc_ok(&sector(0, 1)));
-    assert!(config::pending("4f02-00000001").is_none());
+    assert!(UNFINISHED.lock().unwrap().is_empty());
+}
+
+#[test]
+fn reset_asks_first() {
+    let _w = world(two());
+    let mut h = H::new(None);
+    h.click("reset to factory settings", 0);
+    h.shot("reset");
+    assert!(h.sees("can't be undone"));
+    h.click("cancel", 0);
+    assert!(!h.sees("yes, reset") && devs()[0].writes.is_empty());
+    h.click("reset to factory settings", 0);
+    h.app.stages[0] = "9000".into(); // typed but not saved: replaced too
+    h.app.stages_edited = true;
+    h.click("yes, reset", 0);
+    h.wait("the reset", |a| a.toast == "the mouse is back to its factory settings");
+    assert_eq!(stages(0), [800, 1600]);
+    assert_eq!(h.app.stages[..3], ["800", "1600", ""]);
 }
 
 #[test]

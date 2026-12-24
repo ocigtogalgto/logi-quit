@@ -91,7 +91,7 @@ fn reset(g: &mut Vec<Dev>) {
     *g = vec![dev("ALPHA", 1, f, &[800, 1600, 3200]), b];
 }
 
-/// One test at a time, each with fresh mice and an empty settings folder.
+/// One test at a time, each with fresh mice and an empty appdata folder.
 #[cfg(test)]
 pub fn world(mice: Vec<Dev>) -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
@@ -102,6 +102,7 @@ pub fn world(mice: Vec<Dev>) -> MutexGuard<'static, ()> {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     std::env::set_var("APPDATA", &d);
+    crate::onboard::UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *DEVS.lock().unwrap_or_else(|e| e.into_inner()) = mice;
     g
 }

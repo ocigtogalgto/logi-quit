@@ -8,7 +8,7 @@
 //!   checked there on a real G502 HERO. libratbag's 3-byte jump is wrong for real mice.
 //! - a macro sector needs the same checksum as a profile (the mouse refuses it otherwise):
 //!   reverselogitech (MIT, a4d6ad9), README "Macros", tried on a real PRO X 2 SUPERLIGHT (profile format 7)
-use crate::hid::{err, Error, Res};
+use crate::hid::{Error, Res};
 use crate::onboard::{keys_text, parse_keys, with_crc, MOUSE};
 use std::collections::BTreeSet;
 
@@ -322,14 +322,6 @@ pub fn steps(m: &Macro) -> Option<Vec<Step>> {
     (compile(&out, m.repeat).as_ref() == Ok(m)).then_some(out)
 }
 
-/// Read a sector out of a list; anything else is "not there".
-pub fn from_list(list: &[(u16, Vec<u8>)]) -> impl FnMut(u16) -> Res<Vec<u8>> + '_ {
-    move |s| match list.iter().find(|(n, _)| *n == s) {
-        Some((_, d)) => Ok(d.clone()),
-        None => err(2, "not in this backup"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,7 +390,10 @@ mod tests {
         let mut unknown = vec![0xFFu8; 255];
         unknown[..3].copy_from_slice(&[0x20, 1, 0xFF]); // the wheel: understood as a length, not shown
         let list = vec![(5, a), (6, b), (7, c), (9, looped), (10, unknown), (11, vec![0; 255])];
-        let mut read = from_list(&list);
+        let mut read = |s: u16| match list.iter().find(|(n, _)| *n == s) {
+            Some((_, d)) => Ok(d.clone()),
+            None => crate::hid::err(2, "not there"),
+        };
         let mut used = BTreeSet::new();
         assert!(sectors_used(&mut read, (6, 0), &mut used).unwrap());
         assert_eq!(used.into_iter().collect::<Vec<_>>(), [6, 7]);

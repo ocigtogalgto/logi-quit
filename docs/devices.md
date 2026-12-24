@@ -18,8 +18,8 @@ used with Logi Quit on real hardware.
 ## Should work (profile formats 1-5, same as libratbag)
 
 Battery, DPI, polling rate and every button should work. **Reading works, but saving to the
-mouse hasn't been tested on any of these yet.** Logi Quit backs up the profile before every
-save, and you can put it back with "restore backup".
+mouse hasn't been tested on any of these yet.** If a save goes wrong,
+"reset to factory settings" puts back the settings the mouse came with.
 
 | Mouse | USB ids | Notes |
 |---|---|---|
