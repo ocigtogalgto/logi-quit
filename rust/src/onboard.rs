@@ -1,8 +1,8 @@
+use crate::config::{self, Change};
 use crate::device::ident;
 use crate::hid::{err, Error, Hidpp, Res};
 use crate::macros::{self, Macro, Support};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::BTreeSet;
 
 pub const F_ONBOARD: u16 = 0x8100;
 
@@ -240,22 +240,6 @@ pub fn is_empty(d: &[u8]) -> bool {
     d.iter().all(|b| *b == 0) || d[..d.len() - 2].iter().all(|b| *b == 0xFF)
 }
 
-/// One sector a save is about to change.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Change {
-    pub sector: u16,
-    pub old: Vec<u8>,
-    pub new: Vec<u8>,
-}
-
-/// Saves that were cut off because the mouse went away, by mouse. They are undone when it comes
-/// back. Only in memory: nothing is kept on the PC.
-pub static UNFINISHED: Mutex<BTreeMap<String, Vec<Change>>> = Mutex::new(BTreeMap::new());
-
-fn unfinished() -> MutexGuard<'static, BTreeMap<String, Vec<Change>>> {
-    UNFINISHED.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// The profile the mouse left the factory with. It is read-only and in the mouse itself, so it is
 /// always the right one for that model.
 const FACTORY: u16 = 0x0101;
@@ -442,28 +426,35 @@ impl<'a> Onboard<'a> {
         Ok((sector, old))
     }
 
-    /// Write sectors in order (the profile last) as one step: write, verify, and put everything back
-    /// on failure, now or when the mouse comes back.
+    /// Write sectors in order (the profile last) as one step: first a note on disk so a cut-off save
+    /// can be repaired, then write, verify, and put everything back on failure.
     fn commit(&self, changes: Vec<Change>) -> Res<()> {
         let sector = changes.last().expect("a save has a profile").sector;
         let todo: Vec<Change> = changes.into_iter().filter(|c| c.old != c.new).collect();
-        let unit = self.unit()?;
-        for c in &todo {
-            if let Err(e) = self.write_verified(c.sector, &c.new) {
-                if self.put_back(&todo).is_ok() {
-                    let _ = self.reload(sector);
-                    return err(6, format!("{e}. your previous settings were put back"));
-                }
-                return err(6, format!("{e}. your previous settings couldn't be put back yet: {}", match unit {
-                    Some(u) => {
-                        unfinished().insert(u, todo.clone());
-                        "leave the app open, that happens when the mouse reconnects"
-                    }
-                    None => "use 'reset to factory settings' when the mouse is back",
-                }));
+        if !todo.is_empty() {
+            let unit = self.unit()?;
+            if let Some(u) = &unit {
+                config::set_pending(u, &todo).map_err(|e| Error::Hidpp(3, format!(
+                    "couldn't write to the app's folder in appdata ({}), so the mouse wasn't touched", e.kind())))?;
             }
+            for c in &todo {
+                if let Err(e) = self.write_verified(c.sector, &c.new) {
+                    return match self.put_back(&todo) {
+                        Ok(()) => {
+                            unit.iter().for_each(|u| config::clear_pending(u));
+                            let _ = self.reload(sector);
+                            err(6, format!("{e}. your previous settings were put back"))
+                        }
+                        Err(_) => err(6, format!("{e}. your previous settings couldn't be put back yet: {}", if unit.is_some() {
+                            "that happens when the mouse reconnects"
+                        } else {
+                            "use 'reset to factory settings' when the mouse is back"
+                        })),
+                    };
+                }
+            }
+            unit.iter().for_each(|u| config::clear_pending(u));
         }
-        unit.iter().for_each(|u| drop(unfinished().remove(u)));
         match self.reload(sector) {
             Err(e) if !todo.is_empty() => err(6, format!("it is stored, but the mouse didn't start using it ({e}). turn the mouse off and on")),
             r => r,
@@ -480,11 +471,15 @@ impl<'a> Onboard<'a> {
         Ok(())
     }
 
-    /// Undo a save that was cut off because the mouse went away.
+    /// Finish or undo a save that was cut off (mouse gone, app closed, power lost).
     /// Returns true if something had to be put back.
     pub fn repair(&self) -> Res<bool> {
         let Some(unit) = self.unit()? else { return Ok(false) };
-        let Some(changes) = unfinished().get(&unit).cloned() else { return Ok(false) };
+        let Some(changes) = config::pending(&unit) else { return Ok(false) };
+        if changes.is_empty() || changes.iter().any(|c| c.old.len() != self.sector_size || c.sector < 1 || c.sector >= self.sectors.min(0x100)) {
+            config::clear_pending(&unit);
+            return Ok(false);
+        }
         let mut now = Vec::new();
         for c in &changes {
             now.push(self.read_sector(c.sector)?);
@@ -499,7 +494,7 @@ impl<'a> Onboard<'a> {
             self.reload(changes.last().unwrap().sector)?;
             fixed = !undo.is_empty();
         }
-        unfinished().remove(&unit);
+        config::clear_pending(&unit);
         Ok(fixed)
     }
 
@@ -521,7 +516,9 @@ impl<'a> Onboard<'a> {
 
     /// Name for this one mouse, None if it doesn't say which one it is.
     fn unit(&self) -> Res<Option<String>> {
-        Ok(ident(self.h)?.filter(|(ids, unit)| !ids.is_empty() && *unit != 0).map(|(ids, unit)| format!("{ids:04x?} {unit:08x}")))
+        Ok(ident(self.h)?.filter(|(ids, unit)| !ids.is_empty() && *unit != 0).map(|(ids, unit)| {
+            format!("{}-{unit:08x}", ids.iter().map(|m| format!("{m:04x}")).collect::<Vec<_>>().join("-"))
+        }))
     }
 
     /// Button records of a profile, both layers.

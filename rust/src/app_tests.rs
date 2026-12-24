@@ -3,7 +3,7 @@
 use super::*;
 use crate::fake::{self, dev, devs, world, Dev};
 use crate::macros::{Kind, Step as S};
-use crate::onboard::{crc_ok, is_empty, parse_stages, with_crc, Change, UNFINISHED};
+use crate::onboard::{crc_ok, is_empty, parse_stages, with_crc};
 use crate::software::Canvas;
 use eframe::egui::*;
 
@@ -42,7 +42,7 @@ struct W(Worker, Receiver<Msg>);
 impl W {
     fn new() -> W {
         let (tx, rx) = channel();
-        let mut w = Worker { tx, ctx: Context::default(), mouse: None, last: None };
+        let mut w = Worker { tx, ctx: Context::default(), mouse: None, last: None, cfg: config::load() };
         w.connect(None).unwrap();
         W(w, rx)
     }
@@ -113,20 +113,53 @@ fn cut_off_save_is_only_repaired_on_the_same_mouse() {
 }
 
 #[test]
-fn good_data_on_the_mouse_is_never_undone() {
+fn a_finished_save_is_not_undone_after_a_crash() {
     let _w = world(two());
     let mut w = W::new();
     w.save(&[400, 900]);
+    // the note on disk is still there because the app was killed right after writing
     let old = fake::profile(2, &[800, 1600, 3200]);
-    let left_over = |new: Vec<u8>| UNFINISHED.lock().unwrap().insert("[4f02] 00000001".into(), vec![Change { sector: 1, old: old.clone(), new }]);
-    left_over(sector(0, 1)); // the save was finished after all
+    config::set_pending("4f02-00000001", &[config::Change { sector: 1, old: old.clone(), new: sector(0, 1) }]).unwrap();
     assert_eq!(w.reconnect(), "");
     assert_eq!(stages(0), [400, 900]);
-    assert!(UNFINISHED.lock().unwrap().is_empty());
-    left_over(fake::profile(2, &[123])); // somebody else (G HUB) saved good data since
+    assert!(config::pending("4f02-00000001").is_none());
+    // somebody else (G HUB) saved good data since: keep it
+    config::set_pending("4f02-00000001", &[config::Change { sector: 1, old, new: fake::profile(2, &[123]) }]).unwrap();
     assert_eq!(w.reconnect(), "");
     assert_eq!(stages(0), [400, 900]);
-    assert!(UNFINISHED.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cut_off_save_is_repaired_after_a_restart() {
+    let _w = world(two());
+    let mut w = W::new();
+    devs()[0].die_after = Some(3);
+    w.save(&[400]);
+    drop(w);
+    wake(0);
+    W::new();
+    assert_eq!(stages(0), [800, 1600, 3200]);
+    assert!(crc_ok(&sector(0, 1)));
+}
+
+#[test]
+fn remembers_the_picked_mouse() {
+    let _w = world(two());
+    let mut w = W::new();
+    let beta = Worker::find().unwrap().1[1].0.clone();
+    w.run(Job::Switch(beta));
+    assert_eq!(W::new().0.last.unwrap().1, "BETA");
+}
+
+#[test]
+fn no_note_no_save() {
+    let _w = world(two());
+    let mut w = W::new();
+    std::fs::write(config::dir(), "a file where the folder should be").unwrap();
+    let said = w.save(&[400]);
+    assert!(said.contains("couldn't write to the app's folder"), "{said}");
+    assert_eq!(stages(0), [800, 1600, 3200]);
+    assert!(devs()[0].writes.is_empty());
 }
 
 #[test]
@@ -183,24 +216,6 @@ fn cut_off_reset_is_repaired_too() {
     wake(0);
     w.reconnect();
     assert_eq!(stages(0), [800, 1600]);
-}
-
-#[test]
-fn nothing_is_kept_on_the_pc() {
-    let list = || std::fs::read_dir(crate::files::dir()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("logiquit-") && !n.to_string_lossy().contains("logiquit-test")).count();
-    let before = list();
-    let _w = world(two());
-    let mut w = W::new();
-    let beta = Worker::find().unwrap().1[1].0.clone();
-    w.save(&[400]);
-    devs()[0].die_after = Some(3);
-    w.save(&[500]);
-    wake(0);
-    w.reconnect();
-    w.reset();
-    w.run(Job::Switch(beta));
-    assert_eq!(std::fs::read_dir(std::env::var("APPDATA").unwrap()).unwrap().count(), 0);
-    assert_eq!(list(), before);
 }
 
 #[test]
@@ -650,7 +665,7 @@ fn closing_the_window_finishes_the_save() {
     drop(h);
     assert_eq!(stages(0), [4000, 1600, 3200]);
     assert!(crc_ok(&sector(0, 1)));
-    assert!(UNFINISHED.lock().unwrap().is_empty());
+    assert!(config::pending("4f02-00000001").is_none());
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::config::{self, Config};
 use crate::device::{lod_name, Mouse, LODS, MODE_HOST, MODE_ONBOARD};
 use crate::hid::Error;
 use crate::macros::{self, Macro, Step as MacroStep, Support};
@@ -71,7 +72,7 @@ enum Msg {
     Toast(String),
     /// stays until the user does something else
     Problem(String),
-    ReportDone(Result<(), (String, Option<std::path::PathBuf>)>, Option<String>),
+    ReportDone(Result<Option<std::path::PathBuf>, (String, Option<std::path::PathBuf>)>, Option<String>),
     Gone(String),
 }
 
@@ -81,6 +82,7 @@ struct Worker {
     mouse: Option<Mouse>,
     /// the mouse on screen, also while it is asleep
     last: Option<(String, String)>,
+    cfg: Config,
 }
 
 impl Worker {
@@ -187,10 +189,16 @@ impl Worker {
                 return Err(Error::Io(format!("{name} is asleep or off - move it to wake it, or pick another mouse")));
             }
         }
-        let i = i.unwrap_or(0);
+        // files from before v0.1.3 have the name instead of the id
+        let saved = self.cfg.mouse.as_ref().and_then(|w| at(w).or_else(|| list.iter().position(|(_, n)| n == w)));
+        let i = i.or(saved).unwrap_or(0);
         let (id, name) = list[i].clone();
         self.post(Msg::Mice(list, id.clone()));
         let mut m = mice.into_iter().nth(i).unwrap();
+        if pick.as_ref() == Some(&id) {
+            self.cfg.mouse = Some(id.clone());
+            config::save(&self.cfg);
+        }
         self.last = Some((id.clone(), name.clone()));
         let caps = m.dpi_caps().ok();
         self.post(Msg::Device {
@@ -211,17 +219,24 @@ impl Worker {
         self.refresh()
     }
 
+    fn key(&self) -> String {
+        self.mouse.as_ref().map(|m| m.name()).unwrap_or_default()
+    }
+
     fn read_stages(&self, saved: bool) -> Result<(), Error> {
         let m = match &self.mouse { Some(m) => m, None => return Ok(()) };
         match Onboard::new(&m.h).and_then(|ob| ob.read_stages()) {
             Ok(v) => self.post(Msg::Stages { stages: v, from_mouse: true, note: None, saved }),
             Err(e) if !matches!(e, Error::Hidpp(..)) => return Err(e), // gone again; what is on screen stays
-            Err(e) => self.post(Msg::Stages {
-                stages: vec![],
-                from_mouse: false,
-                note: Some(format!("can't read the stages saved on this mouse ({e}), so they can't be saved to it")),
-                saved,
-            }),
+            Err(e) => {
+                let v = self.cfg.stages.get(&self.key()).cloned().unwrap_or_default();
+                self.post(Msg::Stages {
+                    stages: v,
+                    from_mouse: false,
+                    note: Some(format!("can't read the stages saved on this mouse ({e}), so they can't be saved to it")),
+                    saved,
+                });
+            }
         }
         Ok(())
     }
@@ -310,8 +325,11 @@ impl Worker {
         // sending can take a minute; saving to the mouse shouldn't have to wait for it
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            // only a report that couldn't be sent is kept, so the text isn't lost
-            let res = crate::report::send(&r).map_err(|e| (e, crate::report::save(&r).ok()));
+            let saved = crate::report::save(&r).ok();
+            let res = match crate::report::send(&r) {
+                Ok(()) => Ok(saved),
+                Err(e) => Err((e, saved)),
+            };
             let _ = tx.send(Msg::ReportDone(res, missing));
             ctx.request_repaint();
         });
@@ -359,6 +377,9 @@ impl Worker {
                 let caps = m.dpi_caps()?;
                 let s: Vec<u16> = stages.iter().map(|d| if *d == 0 { 0 } else { caps.snap(*d) }).collect();
                 Onboard::new(&m.h)?.set_stages(&s, active, None)?;
+                let k = self.key();
+                self.cfg.stages.insert(k, stages);
+                config::save(&self.cfg);
                 let _ = self.read_stages(true);
                 self.refresh()?;
                 self.toast("dpi stages saved to the mouse");
@@ -552,7 +573,7 @@ impl App {
         ctx.set_visuals_of(egui::Theme::Dark, v);
         let (jtx, jrx) = channel();
         let (mtx, mrx) = channel();
-        let w = Worker { tx: mtx, ctx: ctx.clone(), mouse: None, last: None };
+        let w = Worker { tx: mtx, ctx: ctx.clone(), mouse: None, last: None, cfg: config::load() };
         let worker = std::thread::spawn(move || w.run(jrx));
         let mut app = App {
             jobs: Some(jtx), worker: Some(worker), rx: mrx,
@@ -694,7 +715,8 @@ impl App {
                 Msg::ReportDone(r, missing) => {
                     if let Some(ui) = &mut self.report {
                         let mut text = match r {
-                            Ok(()) => "sent. thank you!".to_string(),
+                            Ok(Some(p)) => format!("sent. thank you!\n\na copy is saved at:\n{}", p.display()),
+                            Ok(None) => "sent. thank you!\n\na copy couldn't be saved on this pc.".into(),
                             Err((e, Some(p))) => format!(
                                 "couldn't send: {e}.\n\nyour report is saved at:\n{}\n\nyou can try again later, or post it at:\n{}",
                                 p.display(), crate::report::ISSUES_URL),

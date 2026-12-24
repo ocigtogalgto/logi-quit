@@ -155,8 +155,9 @@ pub fn device_dump() -> String {
     s
 }
 
-/// Everything in one text file, for when sending fails.
+/// Everything in one text file, kept even when sending works.
 pub fn save(r: &Report) -> std::io::Result<PathBuf> {
+    let dir = crate::config::dir().join("reports");
     let mut s = format!("== description ==\n{}\n", r.description);
     if let Some(d) = &r.device_data {
         s.push_str(&format!("\n== device data ==\n{d}\n"));
@@ -164,7 +165,7 @@ pub fn save(r: &Report) -> std::io::Result<PathBuf> {
     if let Some((name, l)) = &r.log {
         s.push_str(&format!("\n== {name} ==\n{l}\n"));
     }
-    crate::files::keep(&format!("logiquit-report-{}", crate::files::stamp()), "txt", &s)
+    crate::config::write_new(&dir, &format!("report-{}", crate::config::stamp()), "txt", &s)
 }
 
 /// Body for Discord: no ping can ever go out, user text only as a file.
@@ -203,7 +204,7 @@ pub fn send(r: &Report) -> Result<(), String> {
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("LogiQuit/", env!("CARGO_PKG_VERSION")))
         .build();
-    let boundary = format!("logiquit{}", crate::files::stamp().replace('-', ""));
+    let boundary = format!("logiquit{}", crate::config::stamp().replace('-', ""));
     let body = multipart(r, &boundary);
     for attempt in 0..2 {
         let res = agent

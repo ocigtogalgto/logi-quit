@@ -1,8 +1,7 @@
 **Open Logi is now called Logi Quit.**
 
 **Backups are gone, there is one "reset to factory settings" button instead.** It uses the copy of the factory settings
-that is built into the mouse. The app no longer keeps anything on your PC, so you can delete `%APPDATA%\OpenLogi`
-(that also deletes the old backups).
+that is built into the mouse.
 
 **New: macros stored in the mouse.** Pick "macro..." for a button. For now on mice where other projects have confirmed
 it: G502 HERO, G502 LIGHTSPEED, G PRO Wireless (keys, clicks, waits, once or while held) and PRO X Superlight 2 (keys and

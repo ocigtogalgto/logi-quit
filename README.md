@@ -32,9 +32,7 @@ on the release page. In PowerShell: `Get-FileHash LogiQuit.exe`.
 - Onboard memory or software mode
 - Several mice and receivers at once, with a mouse picker
 - One button that puts the mouse back to its factory settings
-- Keeps nothing on your PC: your settings are in the mouse, and every mouse carries its own copy of
-  its factory settings. If the mouse drops out during a save, the old settings are put back when it
-  reconnects, as long as the app stays open.
+- If the mouse drops out during a save, the old settings are put back when it reconnects
 
 ## Mice
 
@@ -103,12 +101,14 @@ Reports go to the developer's Discord channel. Don't include passwords or person
 If the app crashes, it offers to write a log file and shows exactly where it saved it.
 You can attach that log to a report.
 
-## Files
+## Where things are kept
 
-The app doesn't use AppData, the registry or any other place on your PC. The only files it can make
-are next to the `.exe` (or in the temp folder if Windows blocks that): a crash log if you say yes to
-one, and a report that couldn't be sent.
-Older versions (Open Logi) kept backups in `%APPDATA%\OpenLogi\`; you can delete that folder.
+Your mouse settings are in the mouse, and every mouse carries its own copy of its factory settings.
+The app keeps a few small files in `%APPDATA%\LogiQuit\`:
+- `settings-rs.json`: the mouse you picked last and the last DPI stages you saved
+- `unfinished-save-...json`: only there during a save, so it can be repaired if it is cut off
+- `logs\`: crash logs
+- `reports\`: a copy of each report
 
 ## Build it yourself
 
