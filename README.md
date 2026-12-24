@@ -51,6 +51,12 @@ G903, G102 / G103 / G203, G305, MX518 (2019).
 **Not possible:** mice on the basic "Wireless Receiver" (USB id c542), such as cheap
 office mice. That receiver has no settings channel at all.
 
+## Older PCs
+
+Open Logi needs 64-bit Windows 10 or 11. It normally draws with OpenGL; if that isn't available it
+switches to drawing without the graphics card by itself. To force that (it also uses less memory),
+start it with `OpenLogi.exe --software`.
+
 ## Known issue
 
 Clicking a DPI stage switches the mouse to **software mode**. In software mode the

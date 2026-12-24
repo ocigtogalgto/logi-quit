@@ -1,5 +1,7 @@
-Update to v0.1.0: **lift-off distance fixed**. The levels were numbered one too low: "low" did nothing,
-"medium" set low, "high" set medium, and the real high couldn't be picked. If you changed lift-off in v0.1.0, set it again.
+**Works on older PCs now.** If a PC has no usable OpenGL (old graphics driver, remote desktop, virtual machine),
+the app used to stop with "the window couldn't be opened". It now draws without the graphics card instead, automatically.
+Also fixed: the selected item in a dropdown was white text on white.
+
 One portable file, no installer, no Python.
 
 Open Logi works with Logitech G mice. It is not affiliated with or endorsed by Logitech.

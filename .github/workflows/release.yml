@@ -71,6 +71,11 @@ jobs:
           $notes = [IO.File]::ReadAllText(".github/release-notes.md").Replace("__SHA_EXE__", $he).Replace("__SHA_BAT__", $hb)
           [IO.File]::WriteAllText("dist/notes.md", $notes)
 
+      # this machine has no graphics card, so it also proves the no-OpenGL window works
+      - name: The app must open and draw its window
+        shell: powershell
+        run: ./.github/smoke-test.ps1 dist/OpenLogi.exe
+
       - name: Upload test build (manual runs)
         if: env.RELEASE_TAG == ''
         uses: actions/upload-artifact@v4
@@ -80,6 +85,7 @@ jobs:
             dist/OpenLogi.exe
             dist/Report.bat
             dist/SHA256SUMS.txt
+            dist/window-*.png
 
       - name: Publish release (tag pushes)
         if: env.RELEASE_TAG != ''

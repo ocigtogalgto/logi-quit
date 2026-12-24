@@ -370,13 +370,12 @@ fn choice_action(c: &str, keys: &str) -> Result<Option<Action>, String> {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext) -> App {
-        let ctx = cc.egui_ctx.clone();
+    pub fn new(ctx: &egui::Context) -> App {
+        let ctx = ctx.clone();
         let mut v = egui::Visuals::dark();
         v.panel_fill = BLACK;
         v.window_fill = BLACK;
         v.extreme_bg_color = BLACK;
-        v.override_text_color = Some(WHITE);
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
             w.rounding = egui::Rounding::ZERO;
             w.bg_fill = BLACK;
@@ -518,6 +517,13 @@ fn head(ui: &mut egui::Ui, t: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl App {
+    /// Draw one frame; used by both the OpenGL and the software window.
+    pub fn show(&mut self, ctx: &egui::Context) {
         self.pump();
         egui::TopBottomPanel::bottom("bar").frame(egui::Frame::none().fill(BLACK).inner_margin(12.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
