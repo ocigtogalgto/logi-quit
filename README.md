@@ -11,7 +11,7 @@ Open Logi works with Logitech G mice. It is not affiliated with or endorsed by L
 1. Download **`OpenLogi.exe`** from the [latest release](../../releases/latest).
    It's one portable file: no installer, no Python.
 2. Double-click it. Windows will probably say **"Windows protected your PC"**, because the
-   file isn't signed with a paid certificate yet. Click **More info**, then **Run anyway**.
+   file isn't signed with a paid certificate and will never be. Click **More info**, then **Run anyway**.
 3. Close G HUB first, including its tray icon. If both run, G HUB overwrites your settings.
 
 To check that your download is the real one, compare its SHA-256 checksum with the one
