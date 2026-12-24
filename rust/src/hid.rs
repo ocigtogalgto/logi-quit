@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(all(windows, not(any(test, feature = "fake"))))]
 use std::sync::mpsc::channel;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const VID: u16 = 0x046D;
-const SW_ID: u8 = 0x0B;
 
 #[derive(Debug, Clone)]
 pub enum Error {
@@ -82,7 +81,7 @@ fn receiver_name(pid: u16) -> Option<&'static str> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(any(test, feature = "fake"))))]
 pub fn enumerate() -> Res<Vec<Iface>> {
     let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
     let mut out: Vec<(String, Iface)> = Vec::new();
@@ -112,7 +111,12 @@ pub fn enumerate() -> Res<Vec<Iface>> {
     Ok(out.into_iter().map(|(_, i)| i).collect())
 }
 
-#[cfg(not(windows))]
+#[cfg(any(test, feature = "fake"))]
+pub fn enumerate() -> Res<Vec<Iface>> {
+    crate::fake::enumerate()
+}
+
+#[cfg(not(any(windows, test, feature = "fake")))]
 pub fn enumerate() -> Res<Vec<Iface>> {
     Err(Error::Io("this build only talks to mice on Windows".into()))
 }
@@ -127,14 +131,15 @@ pub struct Transport {
 }
 
 impl Transport {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(any(test, feature = "fake"))))]
     pub fn open(iface: &Iface) -> Res<Transport> {
         let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
         let (tx, rx) = channel::<Vec<u8>>();
         let (wtx, wrx) = channel::<Vec<u8>>();
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
-        let writer = iface.paths.iter().position(|(_, u)| *u == 0x0002).unwrap_or(0);
+        // long reports: usage 0x0002 on page 0xFF00, 0x0602 on page 0xFF43
+        let writer = iface.paths.iter().position(|(_, u)| u & 0xFF == 0x02).unwrap_or(0);
         let mut wrx = Some(wrx);
         let mut opened = 0;
         for (i, (path, _)) in iface.paths.iter().enumerate() {
@@ -171,9 +176,19 @@ impl Transport {
         Ok(Transport { write_tx: wtx, rx: Mutex::new(rx), stop, threads, long_len: 20 })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(test, feature = "fake"))]
+    pub fn open(_iface: &Iface) -> Res<Transport> {
+        Ok(crate::fake::open())
+    }
+
+    #[cfg(not(any(windows, test, feature = "fake")))]
     pub fn open(_iface: &Iface) -> Res<Transport> {
         Err(Error::Io("this build only talks to mice on Windows".into()))
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn from_channels(write_tx: Sender<Vec<u8>>, rx: Receiver<Vec<u8>>) -> Transport {
+        Transport { write_tx, rx: Mutex::new(rx), stop: Arc::new(AtomicBool::new(false)), threads: vec![], long_len: 20 }
     }
 
     pub fn write(&self, msg: Vec<u8>) -> Res<()> {
@@ -200,16 +215,18 @@ pub struct Hidpp {
     pub devnum: u8,
     idx: Mutex<std::collections::HashMap<u16, u8>>,
     lock: Mutex<()>,
+    sw_id: AtomicU8,
 }
 
 impl Hidpp {
     pub fn new(t: Arc<Transport>, devnum: u8) -> Hidpp {
-        Hidpp { t, devnum, idx: Mutex::new(Default::default()), lock: Mutex::new(()) }
+        Hidpp { t, devnum, idx: Mutex::new(Default::default()), lock: Mutex::new(()), sw_id: AtomicU8::new(0) }
     }
 
     pub fn request(&self, index: u8, func: u8, params: &[u8], timeout_ms: u64) -> Res<Vec<u8>> {
         let _g = self.lock.lock().unwrap();
-        let fnb = (func << 4) | SW_ID;
+        // a different software id each time (8-15), so a late answer isn't taken for this one
+        let fnb = (func << 4) | 8 | (self.sw_id.fetch_add(1, Ordering::Relaxed) & 7);
         let mut msg = vec![0u8; self.t.long_len];
         msg[0] = 0x11;
         msg[1] = self.devnum;
@@ -235,7 +252,7 @@ impl Hidpp {
             if r.len() < 7 || r[1] != self.devnum {
                 continue;
             }
-            if r[0] == 0x10 && r[2] == 0x8F && r[3] == index {
+            if r[0] == 0x10 && r[2] == 0x8F && r[3] == index && r[4] == fnb {
                 let code = r[5];
                 if matches!(code, 4 | 8 | 9) {
                     return Err(Error::Offline(code));

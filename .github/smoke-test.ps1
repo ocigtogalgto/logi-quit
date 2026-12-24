@@ -17,7 +17,7 @@ $full = (Resolve-Path $Exe).Path
 function Check($name, $argList) {
   if ($argList) { Start-Process $full -ArgumentList $argList } else { Start-Process $full }
   Start-Sleep 12
-  $p = @(Get-Process OpenLogi -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+  $p = @(Get-Process LogiQuit -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
   if (-not $p) { throw "$name`: no window is open" }
   $p = $p[0]
   $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine
@@ -39,7 +39,7 @@ function Check($name, $argList) {
   $mb = [Math]::Round($p.WorkingSet64 / 1MB)
   Write-Output "::notice::$name`: window ${w}x$h, drawn with $mode, $blue blue pixels, $mb MB ram"
   $closed = $p.CloseMainWindow() -and $p.WaitForExit(5000)
-  Get-Process OpenLogi -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process LogiQuit -ErrorAction SilentlyContinue | Stop-Process -Force
   if ($h -lt 500) { throw "$name`: that is a message box, not the app window" }
   if ($blue -lt 50) { throw "$name`: the window is empty" }
   if (-not $closed) { throw "$name`: the window did not close" }

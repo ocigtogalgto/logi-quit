@@ -3,11 +3,11 @@ import time
 from pathlib import Path
 
 from .device import Mouse
-from .onboard import Onboard, with_crc
+from .onboard import Onboard
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "dpitest-log.txt"
-BACKUP = Path(os.environ.get("APPDATA", str(ROOT))) / "OpenLogi" / "backups"
+BACKUP = Path(os.environ.get("APPDATA", str(ROOT))) / "LogiQuit" / "backups"
 out = []
 
 
@@ -50,8 +50,10 @@ def main():
                 log(f"byte{pos}={v} -> dpi", cur_dpi(m)[0])
             ob.patch_profile(lambda b, pos=pos: b.__setitem__(pos, orig[pos]))
     finally:
-        ob._write_raw(sec, orig)
         ok = ob.read_sector(sec) == orig
+        if not ok:
+            ob._write_verified(sec, orig)
+            ok = True
         ob.reload(sec)
         log("restored original profile:", ok, "dpi now", cur_dpi(m)[0])
         m.close()

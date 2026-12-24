@@ -68,10 +68,29 @@ pub fn parse_dpi_list(words: &[u16]) -> Res<DpiCaps> {
     Ok(DpiCaps { min: v[0], max: *v.last().unwrap(), values: v })
 }
 
+/// Model ids and the number of this one mouse, from feature 0x0003. None if it doesn't say.
+/// (reply: count, unit id x4, transports x2, model ids 3x2)
+pub fn ident(h: &Hidpp) -> Res<Option<(Vec<u16>, u32)>> {
+    match h.call(F_FW, 0, &[]) {
+        Ok(r) => {
+            let models = [7usize, 9, 11].iter().map(|i| ((r[*i] as u16) << 8) | r[i + 1] as u16).filter(|m| *m != 0).collect();
+            Ok(Some((models, u32::from_be_bytes([r[1], r[2], r[3], r[4]]))))
+        }
+        Err(Error::Hidpp(..)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Mouse {
     pub h: Hidpp,
+    /// tells two mice apart, also two of the same model
+    pub id: String,
     pub link: &'static str,
     caps: Option<DpiCaps>,
+}
+
+fn hits_bytes(actuation: u8, rapid: u8, haptics: u8) -> [u8; 3] {
+    [actuation << 2, if rapid == 0 { 1 << 2 } else { (rapid << 2) | 1 }, haptics << 2]
 }
 
 pub struct Hits {
@@ -88,7 +107,7 @@ impl Mouse {
         }
         let mut found = Vec::new();
         let mut asleep = false;
-        for i in &ifaces {
+        for (at, i) in ifaces.iter().enumerate() {
             let t = match Transport::open(i) {
                 Ok(t) => Arc::new(t),
                 Err(_) => continue,
@@ -97,14 +116,30 @@ impl Mouse {
             for n in nums {
                 let h = Hidpp::new(t.clone(), n);
                 match h.ping() {
-                    Ok((major, _)) if major >= 2 => found.push(Mouse {
-                        h,
-                        link: if n == 0xFF { "usb cable" } else { "wireless (lightspeed)" },
-                        caps: None,
-                    }),
-                    Err(Error::Offline(_)) => asleep = true,
+                    Ok((major, _)) if major >= 2 => {}
+                    Err(Error::Offline(_)) => {
+                        asleep = true;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                // 0x0005 function 2 = device type: 3 mouse, 5 trackball (Solaar DEVICE_KIND)
+                match h.call(F_NAME, 2, &[]) {
+                    Ok(r) if !matches!(r[0], 3 | 5) => continue, // keyboard, headset...
+                    Err(Error::Offline(_)) => {
+                        asleep = true;
+                        continue;
+                    }
                     _ => {}
                 }
+                let id = match ident(&h) {
+                    Ok(Some((_, unit))) if unit != 0 => format!("{unit:08x}"),
+                    _ => format!("{:04x}-{at}-{n}", i.pid),
+                };
+                if found.iter().any(|m: &Mouse| m.id == id) {
+                    continue; // the same mouse, by cable and by receiver
+                }
+                found.push(Mouse { h, id, link: if n == 0xFF { "usb cable" } else { "wireless (lightspeed)" }, caps: None });
             }
         }
         if found.is_empty() {
@@ -114,7 +149,11 @@ impl Mouse {
     }
 
     pub fn alive(&self) -> bool {
-        self.h.ping().is_ok()
+        // one lost answer is not a mouse that went away
+        match self.h.ping() {
+            Err(Error::NoReply) => self.h.ping().is_ok(),
+            r => r.is_ok(),
+        }
     }
 
     pub fn name(&self) -> String {
@@ -233,8 +272,9 @@ impl Mouse {
         if !(1..=3).contains(&lod) || !self.lod_supported() {
             return err(9, "lift-off distance can't be changed on this device");
         }
-        match Onboard::new(&self.h) {
-            Ok(ob) if ob.format >= 6 && ob.layout().is_ok() => {
+        let ob = if self.h.has(F_ONBOARD) { Some(Onboard::new(&self.h)?) } else { None };
+        match ob {
+            Some(ob) if ob.format >= 6 => {
                 ob.set_lod(lod)?;
             }
             _ => {
@@ -270,13 +310,34 @@ impl Mouse {
         Ok(Hits { actuation: r[1] >> 2, rapid: if r[2] & 1 != 0 { r[2] >> 2 } else { 0 }, haptics: r[3] >> 2 })
     }
 
-    pub fn set_hits(&self, button: u8, a: u8, rt: u8, hp: u8) -> Res<()> {
+    /// Save the hits settings of both buttons in the profile and use them right away.
+    /// Returns false if this mouse's profile has no place for them.
+    pub fn save_hits(&self, v: &[(u8, u8, u8)]) -> Res<bool> {
         let (ma, mr, mh) = self.hits_caps()?;
-        if !(1..=ma).contains(&a) || rt > mr || hp > mh {
+        if v.len() != 2 || v.iter().any(|(a, r, h)| !(1..=ma).contains(a) || *r > mr || *h > mh) {
             return err(3, "hits value out of range");
         }
-        let wire = if rt == 0 { 1 << 2 } else { (rt << 2) | 1 };
-        self.h.call(F_HITS, 1, &[button, a << 2, wire, hp << 2])?;
+        let mut saved = false;
+        if self.h.has(F_ONBOARD) {
+            let ob = Onboard::new(&self.h)?;
+            if ob.format == 8 {
+                let mut b = [0u8; 6];
+                for (i, (a, r, h)) in v.iter().enumerate() {
+                    b[3 * i..3 * i + 3].copy_from_slice(&hits_bytes(*a, *r, *h));
+                }
+                ob.set_hits(b)?;
+                saved = true;
+            }
+        }
+        for (b, (a, r, h)) in v.iter().enumerate() {
+            self.set_hits(b as u8, *a, *r, *h)?;
+        }
+        Ok(saved)
+    }
+
+    fn set_hits(&self, button: u8, a: u8, rt: u8, hp: u8) -> Res<()> {
+        let b = hits_bytes(a, rt, hp);
+        self.h.call(F_HITS, 1, &[button, b[0], b[1], b[2]])?;
         let now = self.get_hits(button)?;
         if (now.actuation, now.rapid, now.haptics) != (a, rt, hp) {
             return err(5, "the mouse did not take the new hits settings");

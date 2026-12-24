@@ -1,9 +1,13 @@
 [package]
-name = "openlogi"
-version = "0.1.2"
+name = "logiquit"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Open-source settings tool for Logitech G mice"
+
+[features]
+# test-only: two simulated mice instead of real ones (src/fake.rs), for trying the window without hardware
+fake = []
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }

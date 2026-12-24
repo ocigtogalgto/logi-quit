@@ -1,4 +1,8 @@
-use crate::hid::{err, Hidpp, Res};
+use crate::config::{self, Backup, Change};
+use crate::device::ident;
+use crate::hid::{err, Error, Hidpp, Res};
+use crate::macros::{self, Macro, Support};
+use std::collections::BTreeSet;
 
 pub const F_ONBOARD: u16 = 0x8100;
 
@@ -71,6 +75,14 @@ fn key_table() -> Vec<(String, u8)> {
     for i in 13..=24u8 {
         v.push((format!("f{i}"), 0x68 + i - 13));
     }
+    // numpad, the extra key of european keyboards, menu (HID usage tables, keyboard page)
+    for (n, c) in [("numlock", 0x53u8), ("numdiv", 0x54), ("nummult", 0x55), ("numminus", 0x56), ("numplus", 0x57),
+                   ("numenter", 0x58), ("num0", 0x62), ("numdot", 0x63), ("iso", 0x64), ("menu", 0x65)] {
+        v.push((n.to_string(), c));
+    }
+    for i in 1..=9u8 {
+        v.push((format!("num{i}"), 0x59 + i - 1));
+    }
     v
 }
 
@@ -90,11 +102,13 @@ pub fn parse_keys(text: &str) -> Result<(u8, u8), String> {
         };
         if let Some((_, b)) = MODS.iter().find(|(n, _)| *n == p) {
             mods |= b;
-        } else if let Some((_, c)) = keys.iter().find(|(n, _)| n == p) {
+        } else if let Some(c) = keys.iter().find(|(n, _)| n == p).map(|(_, c)| *c)
+            .or_else(|| u8::from_str_radix(p.strip_prefix("key")?, 16).ok().filter(|c| *c > 3))
+        {
             if key != 0 {
                 return Err("only one non-modifier key is allowed".into());
             }
-            key = *c;
+            key = c;
         } else {
             return Err(format!("unknown key '{p}'"));
         }
@@ -117,12 +131,27 @@ pub enum Action {
     Media(u16),
     Function(u8),
     Disabled,
+    /// a macro in the mouse's memory: sector, offset
+    Macro(u16, u16),
     Other([u8; 4]),
+}
+
+/// What to put on a button.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Assign {
+    Action(Action),
+    NewMacro(Macro),
 }
 
 impl Action {
     pub fn decode(r: &[u8]) -> Action {
         let v = ((r[2] as u16) << 8) | r[3] as u16;
+        if r[..4] == [0xFF; 4] {
+            return Action::Disabled;
+        }
+        if let Some((sector, at)) = macros::pointer(r) {
+            return Action::Macro(sector, at as u16);
+        }
         if r[0] >> 4 == 8 {
             match r[1] {
                 1 => return Action::Mouse(v),
@@ -145,6 +174,7 @@ impl Action {
             Action::Media(v) => [0x80, 3, (v >> 8) as u8, v as u8],
             Action::Function(f) => [0x90, f, 0, 0],
             Action::Disabled => [0x80, 0, 0xFF, 0xFF],
+            Action::Macro(s, at) => [(s >> 8) as u8, s as u8, (at >> 8) as u8, at as u8],
             Action::Other(r) => r,
         }
     }
@@ -159,6 +189,7 @@ impl Action {
             Action::Function(f) => FUNCTIONS.iter().find(|(_, c)| c == f).map(|(n, _)| n.to_string())
                 .unwrap_or(format!("function {f:02x}")),
             Action::Disabled => "disabled".into(),
+            Action::Macro(..) => "macro".into(),
             Action::Other(r) => format!("other ({:02x}{:02x}{:02x}{:02x})", r[0], r[1], r[2], r[3]),
         }
     }
@@ -189,7 +220,10 @@ pub fn parse_stages(format: u8, d: &[u8]) -> Vec<u16> {
         .map(|i| {
             if format >= 6 {
                 let o = 4 + 5 * i;
-                u16::from_le_bytes([d[o], d[o + 1]])
+                match u16::from_le_bytes([d[o], d[o + 1]]) {
+                    0xFFFF => 0,
+                    v => v,
+                }
             } else {
                 let o = 3 + 2 * i;
                 match u16::from_le_bytes([d[o], d[o + 1]]) {
@@ -201,10 +235,31 @@ pub fn parse_stages(format: u8, d: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+/// Erased or never written: nothing but FF before the checksum, or all 00 (seen on G502 HEROs).
+pub fn is_empty(d: &[u8]) -> bool {
+    d.iter().all(|b| *b == 0) || d[..d.len() - 2].iter().all(|b| *b == 0xFF)
+}
+
+/// What to write to undo a change. The mouse refuses a sector without a good checksum, so an empty
+/// one becomes FF + checksum; one that was already damaged can't go back, so the change is finished.
+fn undone(c: &Change) -> Vec<u8> {
+    if crc_ok(&c.old) {
+        c.old.clone()
+    } else if is_empty(&c.old) {
+        let mut d = vec![0xFF; c.old.len()];
+        with_crc(&mut d);
+        d
+    } else {
+        c.new.clone()
+    }
+}
+
 pub struct Onboard<'a> {
     h: &'a Hidpp,
     pub memory: u8,
     pub format: u8,
+    pub macro_format: u8,
+    pub profiles: u16,
     pub buttons: usize,
     pub sectors: u16,
     pub sector_size: usize,
@@ -214,17 +269,28 @@ impl<'a> Onboard<'a> {
     pub fn new(h: &'a Hidpp) -> Res<Onboard<'a>> {
         let r = h.call(F_ONBOARD, 0, &[])?;
         Ok(Onboard {
-            h, memory: r[0], format: r[1], buttons: r[5] as usize, sectors: r[6] as u16,
-            sector_size: ((r[7] as usize) << 8) | r[8] as usize,
+            h, memory: r[0], format: r[1], macro_format: r[2], profiles: r[3] as u16, buttons: r[5] as usize,
+            sectors: r[6] as u16, sector_size: ((r[7] as usize) << 8) | r[8] as usize,
         })
     }
 
     pub fn layout(&self) -> Res<(usize, usize)> {
         match (self.memory, self.format) {
-            (1, 8) => Ok((48, 112)),
-            (1, 1..=5) => Ok((32, 96)),
+            // 7 (PRO X 2 SUPERLIGHT): same places as 8, reverselogitech (MIT, a4d6ad9) README
+            // "Profile layout", written and read back there on a real mouse
+            (1, 7 | 8) if self.fits(48, 112) => Ok((48, 112)),
+            (1, 1..=5) if self.fits(32, 96) => Ok((32, 96)),
             _ => err(9, format!("onboard profile format {} is not supported", self.format)),
         }
+    }
+
+    /// The button count and sector size come from the mouse; everything below indexes with them.
+    fn fits(&self, main: usize, shift: usize) -> bool {
+        self.buttons <= 16 && main + 4 * self.buttons <= shift && (208..=1024).contains(&self.sector_size)
+    }
+
+    pub fn macro_support(&self) -> Support {
+        macros::support(self.memory, self.macro_format, self.format)
     }
 
     pub fn read_sector(&self, sector: u16) -> Res<Vec<u8>> {
@@ -266,16 +332,15 @@ impl<'a> Onboard<'a> {
     }
 
     /// Whether "get active profile" counts from 1 on this model (libratbag INDEX_OFFSET list).
-    fn one_based(&self) -> Option<bool> {
-        let r = self.h.call(0x0003, 0, &[]).ok()?;
-        let models: Vec<u16> = [7usize, 9, 11].iter().map(|i| ((r[*i] as u16) << 8) | r[i + 1] as u16).filter(|m| *m != 0).collect();
+    fn one_based(&self) -> Res<Option<bool>> {
+        let models = match ident(self.h)? { Some((m, _)) => m, None => return Ok(None) };
         if models.iter().any(|m| ONE_BASED_MODELS.contains(m)) {
-            return Some(true);
+            return Ok(Some(true));
         }
         if models.iter().any(|m| ZERO_BASED_MODELS.contains(m)) {
-            return Some(false);
+            return Ok(Some(false));
         }
-        None
+        Ok(None)
     }
 
     pub fn active_sector(&self) -> Res<u16> {
@@ -283,7 +348,7 @@ impl<'a> Onboard<'a> {
         let raw = self.h.call(F_ONBOARD, 4, &[])?[1] as i32;
         let limit = self.sectors.min(0x100);
         let ok = |i: i32| i >= 0 && (i as usize) < d.len() && d[i as usize].1 != 0 && d[i as usize].0 >= 1 && d[i as usize].0 < limit;
-        let one = self.one_based().unwrap_or(self.format >= 6);
+        let one = self.one_based()?.unwrap_or(self.format >= 6);
         let order = if one { [raw - 1, raw] } else { [raw, raw - 1] };
         for i in order {
             if ok(i) {
@@ -321,101 +386,261 @@ impl<'a> Onboard<'a> {
         Ok(())
     }
 
+    /// Every button must hold a record we know and at least one a click, key or function; otherwise
+    /// the layout is a wrong guess for this mouse. 00/01 = play macro, 10/11 = stop it, 20 = stop all
+    /// (Solaar ButtonBehavior), 8x = key or click, 9x = function, FF = off.
+    fn known_buttons(&self, d: &[u8]) -> bool {
+        let Ok((off, _)) = self.layout() else { return false };
+        let recs: Vec<&[u8]> = (0..self.buttons).map(|i| &d[off + 4 * i..off + 4 * i + 4]).collect();
+        recs.iter().all(|r| matches!(r[0], 0 | 1 | 0x10 | 0x11 | 0x20 | 0x80..=0x9F) || **r == [0xFF; 4]) && recs.iter().any(|r| matches!(r[0] >> 4, 8 | 9))
+    }
+
     /// Read the active profile, change it, write it back with a backup, verify, roll back on failure.
     pub fn patch(&self, tag: &str, f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), String>) -> Res<u16> {
-        let (off, _) = self.layout()?;
+        let (sector, old) = self.read_active()?;
+        let mut new = old.clone();
+        f(&mut new).map_err(|e| Error::Hidpp(3, e))?;
+        with_crc(&mut new);
+        self.commit(tag, vec![Change { sector, old, new }])?;
+        Ok(sector)
+    }
+
+    /// The active profile, only if it is safe to change.
+    fn read_active(&self) -> Res<(u16, Vec<u8>)> {
+        self.layout()?;
         let sector = self.active_sector()?;
         if sector < 1 || sector >= self.sectors.min(0x100) {
             return err(3, format!("refusing to write sector {sector:04x}"));
         }
         let old = self.read_sector(sector)?;
         if old.len() != self.sector_size || !crc_ok(&old) {
-            return err(3, "current profile checksum is wrong; not touching it");
+            return err(3, "the profile on the mouse is damaged (wrong checksum). use 'restore backup'");
         }
-        for i in 0..self.buttons {
-            let r = &old[off + 4 * i..off + 4 * i + 4];
-            if !(r[0] >> 4 == 8 || r[0] >> 4 == 9 || r == [0xFF; 4]) {
-                return err(3, "profile layout not recognised, nothing written");
+        if !self.known_buttons(&old) {
+            return err(3, "profile layout not recognised, nothing written");
+        }
+        Ok((sector, old))
+    }
+
+    /// Write sectors in order (the profile last) as one step: backup first, then a note on disk
+    /// so a cut-off save can be repaired, then write, verify, and put everything back on failure.
+    fn commit(&self, tag: &str, changes: Vec<Change>) -> Res<()> {
+        let profile = changes.last().expect("a save has a profile").clone();
+        let todo: Vec<Change> = changes.into_iter().filter(|c| c.old != c.new).collect();
+        let (model, unit) = self.key()?;
+        if !todo.is_empty() {
+            let mut extra = self.macro_sectors(&profile.old)?;
+            extra.extend(todo.iter().filter(|c| c.sector != profile.sector).map(|c| (c.sector, c.old.clone())));
+            let disk = |e: std::io::Error| Error::Hidpp(3, format!("couldn't write the backup file ({}), so the mouse wasn't touched", e.kind()));
+            config::backup(&model, self.format, profile.sector, &profile.old, &extra, tag).map_err(disk)?;
+            if let Some(u) = &unit {
+                config::set_pending(u, &todo).map_err(disk)?;
+            }
+            for c in &todo {
+                if let Err(e) = self.write_verified(c.sector, &c.new) {
+                    return match self.put_back(&todo) {
+                        Ok(()) => {
+                            unit.iter().for_each(|u| config::clear_pending(u));
+                            let _ = self.reload(profile.sector);
+                            err(6, format!("{e}. your previous settings were put back"))
+                        }
+                        Err(_) => err(6, format!("{e}. your previous settings couldn't be put back yet: {}", if unit.is_some() {
+                            "that happens when the mouse reconnects, or use 'restore backup'"
+                        } else {
+                            "use 'restore backup'"
+                        })),
+                    };
+                }
+            }
+            unit.iter().for_each(|u| config::clear_pending(u));
+        }
+        match self.reload(profile.sector) {
+            Err(e) if !todo.is_empty() => err(6, format!("it is stored, but the mouse didn't start using it ({e}). turn the mouse off and on")),
+            r => r,
+        }
+    }
+
+    /// Undo a save: the profile first, so it never points to a macro that is being replaced.
+    fn put_back(&self, changes: &[Change]) -> Res<()> {
+        for c in changes.iter().rev() {
+            if self.read_sector(c.sector)? != c.old {
+                self.write_verified(c.sector, &undone(c))?;
             }
         }
-        let mut new = old.clone();
-        f(&mut new).map_err(|e| crate::hid::Error::Hidpp(3, e))?;
-        with_crc(&mut new);
-        if new == old {
-            self.reload(sector)?;
-            return Ok(sector);
+        Ok(())
+    }
+
+    /// Finish or undo a save that was cut off (mouse gone, app closed, power lost).
+    /// Returns true if something had to be put back.
+    pub fn repair(&self) -> Res<bool> {
+        let Some(unit) = self.key()?.1 else { return Ok(false) };
+        let Some(changes) = config::pending(&unit) else { return Ok(false) };
+        if changes.is_empty() || changes.iter().any(|c| c.old.len() != self.sector_size || c.sector < 1 || c.sector >= self.sectors.min(0x100)) {
+            config::clear_pending(&unit);
+            return Ok(false);
         }
-        let model = self.model_key();
-        crate::config::backup(&model, sector, &old, tag);
-        if let Err(e) = self.write_verified(sector, &new) {
-            return match self.write_verified(sector, &old) {
-                Ok(()) => {
-                    let _ = self.reload(sector);
-                    err(6, format!("save failed ({e}); your previous settings were put back"))
-                }
-                Err(_) => {
-                    crate::config::set_pending(&model, sector, &old);
-                    err(6, format!("save failed ({e}) and your previous settings couldn't be put back yet. \
-                                   they will be restored when the mouse reconnects, or use 'restore backup'"))
-                }
-            };
+        let mut now = Vec::new();
+        for c in &changes {
+            now.push(self.read_sector(c.sector)?);
         }
-        self.reload(sector)?;
-        Ok(sector)
+        let all = |f: fn(&Change) -> &Vec<u8>| changes.iter().zip(&now).all(|(c, n)| n == f(c));
+        let mut fixed = false;
+        if !all(|c| &c.new) && !all(|c| &c.old) {
+            // a sector with good data we didn't write means somebody saved again since: keep that
+            let foreign = changes.iter().zip(&now).any(|(c, n)| crc_ok(n) && *n != c.old && *n != c.new);
+            let undo: Vec<Change> = changes.iter().zip(&now).filter(|(_, n)| !foreign || !crc_ok(n)).map(|(c, _)| c.clone()).collect();
+            self.put_back(&undo)?;
+            self.reload(changes.last().unwrap().sector)?;
+            fixed = !undo.is_empty();
+        }
+        config::clear_pending(&unit);
+        Ok(fixed)
     }
 
     /// Write a sector and read it back; up to 3 attempts.
     pub fn write_verified(&self, sector: u16, data: &[u8]) -> Res<()> {
-        let mut last = crate::hid::Error::NoReply;
+        let mut last = Error::NoReply;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
             match self.write_raw(sector, data).and_then(|_| self.read_sector(sector)) {
                 Ok(back) if back == data => return Ok(()),
-                Ok(_) => last = crate::hid::Error::Hidpp(4, "write did not verify".into()),
+                Ok(_) => last = Error::Hidpp(4, "write did not verify".into()),
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    /// Identifies the mouse model for backups: its model ids from feature 0x0003.
-    pub fn model_key(&self) -> String {
-        match self.h.call(0x0003, 0, &[]) {
-            Ok(r) => {
-                let ids: Vec<String> = [7usize, 9, 11]
-                    .iter()
-                    .map(|i| ((r[*i] as u16) << 8) | r[i + 1] as u16)
-                    .filter(|m| *m != 0)
-                    .map(|m| format!("{m:04x}"))
-                    .collect();
-                if ids.is_empty() { "unknown".into() } else { ids.join("-") }
+    /// Names for the files on disk: the model for backups, this one mouse for an unfinished save
+    /// (None if the mouse doesn't say which one it is).
+    pub fn key(&self) -> Res<(String, Option<String>)> {
+        Ok(match ident(self.h)? {
+            Some((ids, unit)) if !ids.is_empty() => {
+                let model = ids.iter().map(|m| format!("{m:04x}")).collect::<Vec<_>>().join("-");
+                let one = (unit != 0).then(|| format!("{model}-{unit:08x}"));
+                (model, one)
             }
-            Err(_) => "unknown".into(),
-        }
+            _ => ("unknown".into(), None),
+        })
     }
 
-    /// Write a saved copy of a profile back, checking it first.
-    pub fn restore(&self, sector: u16, data: &[u8]) -> Res<()> {
-        let (off, _) = self.layout()?;
-        if data.len() != self.sector_size || !crc_ok(data) {
-            return err(3, "that backup is damaged, nothing written");
+    /// Button records of a profile, both layers.
+    fn pointers(&self, d: &[u8]) -> Vec<(u16, usize)> {
+        let Ok((main, shift)) = self.layout() else { return vec![] };
+        let n = if self.format >= 6 { 12 } else { 16 };
+        [main, shift].iter().flat_map(|o| (0..n).map(move |i| o + 4 * i)).filter_map(|o| macros::pointer(&d[o..o + 4])).collect()
+    }
+
+    /// The macro sectors a profile uses, with their contents.
+    fn macro_sectors(&self, profile: &[u8]) -> Res<Vec<(u16, Vec<u8>)>> {
+        let mut used = BTreeSet::new();
+        for p in self.pointers(profile) {
+            macros::sectors_used(&mut |s| self.read_sector(s), p, &mut used)?;
         }
-        if !self.directory()?.iter().any(|(s, _)| *s == sector) || sector < 1 || sector >= self.sectors.min(0x100) {
-            return err(3, "that backup is for a profile slot this mouse doesn't have");
-        }
-        for i in 0..self.buttons {
-            let r = &data[off + 4 * i..off + 4 * i + 4];
-            if !(r[0] >> 4 == 8 || r[0] >> 4 == 9 || r == [0xFF; 4]) {
-                return err(3, "that backup doesn't look like a profile for this mouse");
+        let mut out = Vec::new();
+        for s in used {
+            match self.read_sector(s) {
+                Ok(d) => out.push((s, d)),
+                Err(Error::Hidpp(..)) => {} // points outside the mouse's memory
+                Err(e) => return Err(e),
             }
         }
-        let cur = self.read_sector(sector)?;
-        let model = self.model_key();
-        crate::config::backup(&model, sector, &cur, "before-restore");
-        self.write_verified(sector, data)?;
-        self.reload(sector)
+        Ok(out)
+    }
+
+    /// Sectors no macro may be written to: the directory, every profile, and every macro a profile
+    /// uses. `skip`: a profile that is about to be replaced, its macros don't count.
+    /// The bool is false if some macro couldn't be followed, so the list may be incomplete.
+    fn used_sectors(&self, skip: Option<u16>) -> Res<(BTreeSet<u16>, bool)> {
+        let dir = self.directory()?;
+        let mut used: BTreeSet<u16> = (0..=self.profiles).chain(dir.iter().map(|(s, _)| *s)).collect();
+        let mut sure = true;
+        for (s, _) in dir {
+            if Some(s) == skip {
+                continue;
+            }
+            let d = match self.read_sector(s) {
+                Ok(d) => d,
+                Err(Error::Hidpp(2, _)) => continue, // never written (seen on the G305)
+                Err(e) => return Err(e),
+            };
+            for p in self.pointers(&d) {
+                sure &= macros::sectors_used(&mut |s| self.read_sector(s), p, &mut used)?;
+            }
+        }
+        Ok((used, sure))
+    }
+
+    /// `need` sectors for new macros, with what is in them now: empty ones first, then ones that
+    /// hold a macro no button uses any more.
+    fn free_sectors(&self, need: usize) -> Res<Vec<(u16, Vec<u8>)>> {
+        let (used, sure) = self.used_sectors(None)?;
+        let (mut empty, mut old) = (Vec::new(), Vec::new());
+        for s in (1..self.sectors.min(0x100)).filter(|s| !used.contains(s)) {
+            if empty.len() == need {
+                break;
+            }
+            let d = match self.read_sector(s) {
+                Ok(d) => d,
+                Err(Error::Hidpp(..)) => continue,
+                Err(e) => return Err(e),
+            };
+            if is_empty(&d) {
+                empty.push((s, d));
+            } else if sure && crc_ok(&d) && macros::sectors_used(&mut |n| if n == s { Ok(d.clone()) } else { err(2, "") }, (s, 0), &mut BTreeSet::new())? {
+                old.push((s, d));
+            }
+        }
+        empty.extend(old);
+        if empty.len() < need {
+            return err(3, "there is no free place for a macro in the mouse's memory. remove a macro from another button or profile first");
+        }
+        empty.truncate(need);
+        Ok(empty)
+    }
+
+    /// Write a backup back, with the macros it used, checking everything first.
+    pub fn restore(&self, b: &Backup) -> Res<()> {
+        self.layout()?;
+        if b.data.len() != self.sector_size || !crc_ok(&b.data) {
+            return err(3, "that backup is damaged, nothing written");
+        }
+        if b.format != 0 && b.format != self.format {
+            return err(3, "that backup is from a different kind of mouse, nothing written");
+        }
+        if !self.directory()?.iter().any(|(s, _)| *s == b.sector) || b.sector < 1 || b.sector >= self.sectors.min(0x100) {
+            return err(3, "that backup is for a profile slot this mouse doesn't have");
+        }
+        if !self.known_buttons(&b.data) {
+            return err(3, "that backup doesn't look like a profile for this mouse");
+        }
+        let mut need = BTreeSet::new();
+        for p in self.pointers(&b.data) {
+            macros::sectors_used(&mut macros::from_list(&b.extra), p, &mut need)?;
+        }
+        let mut changes = Vec::new();
+        let mut used = None;
+        for (s, d) in b.extra.iter().filter(|(s, _)| need.contains(s)) {
+            if d.len() != self.sector_size || !crc_ok(d) || *s < 1 || *s >= self.sectors.min(0x100) {
+                return err(3, "a macro in that backup is damaged, nothing written");
+            }
+            let old = self.read_sector(*s)?;
+            if old == *d {
+                continue;
+            }
+            if used.is_none() {
+                used = Some(self.used_sectors(Some(b.sector))?);
+            }
+            let (taken, sure) = used.as_ref().unwrap();
+            if taken.contains(s) || !sure {
+                return err(3, "another profile now uses the place of a macro in that backup, nothing written");
+            }
+            changes.push(Change { sector: *s, old, new: d.clone() });
+        }
+        changes.push(Change { sector: b.sector, old: self.read_sector(b.sector)?, new: b.data.clone() });
+        self.commit("before-restore", changes)
     }
 
     pub fn read_buttons(&self) -> Res<Vec<Action>> {
@@ -438,23 +663,70 @@ impl<'a> Onboard<'a> {
             .collect()
     }
 
-    pub fn set_buttons(&self, changes: &[(usize, Action)]) -> Res<u16> {
+    /// The macro behind each button; None where there is none or it can't be shown.
+    pub fn read_macros(&self, buttons: &[Action]) -> Res<Vec<Option<Macro>>> {
+        buttons.iter().map(|a| match a {
+            Action::Macro(s, at) => macros::decode(&mut |s| self.read_sector(s), (*s, *at as usize)),
+            _ => Ok(None),
+        }).collect()
+    }
+
+    /// Change buttons. New macros go to free sectors and are checked there before the profile that
+    /// points to them is written, so a cut-off save leaves the old buttons and macros working.
+    pub fn set_buttons(&self, assign: &[(usize, Assign)]) -> Res<u16> {
         let (off, shift) = self.layout()?;
-        let n = self.buttons;
-        self.patch("buttons", &mut |b| {
-            for (i, a) in changes {
-                if *i >= n {
-                    return Err(format!("no button {}", i + 1));
-                }
-                let rec = a.encode();
-                let (x, y) = (off + 4 * i, shift + 4 * i);
-                if b[y..y + 4] == b[x..x + 4] {
-                    b[y..y + 4].copy_from_slice(&rec);
-                }
-                b[x..x + 4].copy_from_slice(&rec);
+        if let Some((i, _)) = assign.iter().find(|(i, _)| *i >= self.buttons) {
+            return err(3, format!("no button {}", i + 1));
+        }
+        let (sector, old) = self.read_active()?;
+        let news: Vec<&Macro> = assign.iter().filter_map(|(_, a)| match a { Assign::NewMacro(m) => Some(m), _ => None }).collect();
+        let data = news.iter().map(|m| m.sector(self.sector_size, self.macro_support())).collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Error::Hidpp(3, e))?;
+        let free = if data.is_empty() { vec![] } else { self.free_sectors(data.len())? };
+        let mut changes: Vec<Change> = free.into_iter().zip(data).map(|((sector, old), new)| Change { sector, old, new }).collect();
+        let mut place = changes.iter().map(|c| c.sector).collect::<Vec<_>>().into_iter();
+        let mut new = old.clone();
+        for (i, a) in assign {
+            let rec = match a {
+                Assign::Action(a) => a.encode(),
+                Assign::NewMacro(_) => Action::Macro(place.next().unwrap(), 0).encode(),
+            };
+            let (x, y) = (off + 4 * i, shift + 4 * i);
+            if new[y..y + 4] == new[x..x + 4] {
+                new[y..y + 4].copy_from_slice(&rec);
             }
+            new[x..x + 4].copy_from_slice(&rec);
+        }
+        with_crc(&mut new);
+        changes.push(Change { sector, old, new });
+        self.commit("buttons", changes)?;
+        Ok(sector)
+    }
+
+    /// Format 8 keeps the hits settings at 0x26, left then right, in the bytes feature 0x1B0C uses,
+    /// and loads them when the mouse starts: G-Lite (MIT, 584433c) docs/superstrike.md line 33;
+    /// matches our own dump of a PRO X2 SUPERSTRIKE (tests/superstrike_sectors.json).
+    pub fn set_hits(&self, v: [u8; 6]) -> Res<u16> {
+        self.patch("hits", &mut |b| {
+            let now = &b[0x26..0x2C];
+            if now.chunks(3).any(|c| !(1..=10).contains(&(c[0] >> 2)) || c[0] & 3 != 0 || c[1] & 2 != 0 || c[1] >> 2 > 5 || c[2] & 3 != 0 || c[2] >> 2 > 5) {
+                return Err("the hits settings in the profile look odd, nothing written".into());
+            }
+            b[0x26..0x2C].copy_from_slice(&v);
             Ok(())
         })
+    }
+
+    /// Switch to a stage saved on the mouse without leaving onboard memory: function 12,
+    /// libratbag (MIT, f77322f) src/hidpp20.c line 1804, used for every onboard mouse there.
+    pub fn use_stage(&self, i: usize) -> Res<()> {
+        self.h.call(F_ONBOARD, 12, &[i as u8]).map(|_| ())
+    }
+
+    /// Newer formats keep two polling rates: byte 0 for the receiver, byte 1 for the cable
+    /// (OpenMouse docs/logitech-onboard-profiles.md, compared with what G HUB writes).
+    fn rate_at(&self) -> usize {
+        (self.format >= 6 && self.h.devnum == 0xFF) as usize
     }
 
     pub fn rate_hz(&self, byte: u8) -> Option<u32> {
@@ -478,16 +750,17 @@ impl<'a> Onboard<'a> {
     pub fn profile_rate(&self) -> Res<Option<u32>> {
         self.layout()?;
         let d = self.read_sector(self.active_sector()?)?;
-        Ok(self.rate_hz(d[0]))
+        Ok(self.rate_hz(d[self.rate_at()]))
     }
 
     pub fn set_rate(&self, hz: u32) -> Res<u16> {
         let byte = self.rate_byte(hz);
+        let at = self.rate_at();
         self.patch("rate", &mut |b| {
-            if b[0] > 8 {
-                return Err(format!("unexpected rate byte {:#x}", b[0]));
+            if b[at] > 8 {
+                return Err(format!("unexpected rate byte {:#x}", b[at]));
             }
-            b[0] = byte;
+            b[at] = byte;
             Ok(())
         })
     }
@@ -504,16 +777,28 @@ impl<'a> Onboard<'a> {
 
     /// format 8: 5 x (X le16, Y le16, LOD) at 4 (mouse always starts on stage 1);
     /// formats 1-5: 5 x le16 at 3, start stage in byte 1
+    /// `active`: which of `dpis` (0 = empty) the mouse should start with
     pub fn set_stages(&self, dpis: &[u16], active: usize, lod: Option<u8>) -> Res<u16> {
         let fmt8 = self.format >= 6;
         let mut list: Vec<u16> = dpis.iter().copied().filter(|d| *d > 0).take(5).collect();
-        let mut start = active.min(list.len().saturating_sub(1));
+        if list.is_empty() {
+            return err(3, "enter at least one dpi stage");
+        }
+        // empty boxes are dropped, so count only the filled ones before it
+        let mut start = match dpis.get(active) {
+            Some(d) if *d > 0 => dpis[..active].iter().filter(|d| **d > 0).count(),
+            _ => 0,
+        };
         if fmt8 && start > 0 {
             let a = list.remove(start);
             list.insert(0, a);
             start = 0;
         }
+        // stage used while the sniper button is held; libratbag calls it switched_dpi
+        let shift_at = if fmt8 { 3 } else { 2 };
+        let format = self.format;
         self.patch("dpi", &mut |b| {
+            let sniper = parse_stages(format, b).get(b[shift_at] as usize).copied().filter(|d| *d > 0);
             for i in 0..5 {
                 let v = list.get(i).copied().unwrap_or(0);
                 if fmt8 {
@@ -528,9 +813,9 @@ impl<'a> Onboard<'a> {
                     b[o..o + 2].copy_from_slice(&w);
                 }
             }
-            if !fmt8 {
-                b[1] = start as u8;
-            }
+            b[if fmt8 { 2 } else { 1 }] = start as u8;
+            // keep the sniper button on the same dpi, or at least on a stage that exists
+            b[shift_at] = list.iter().position(|d| Some(*d) == sniper).unwrap_or((b[shift_at] as usize).min(list.len() - 1)) as u8;
             Ok(())
         })
     }

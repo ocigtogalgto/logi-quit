@@ -15,8 +15,6 @@ REPORT_SHORT = 0x10
 REPORT_LONG = 0x11
 LONG_LEN = 20
 
-SW_ID = 0x0B  # our software id (1..15), lets us tell our replies apart
-
 # Known PIDs. Anything else from Logitech with a HID++ collection is still tried.
 RECEIVER_PIDS = {
     0xC54D: "LIGHTSPEED receiver (PRO X SUPERLIGHT 2)",
@@ -91,13 +89,14 @@ def find_hidpp_interfaces():
     hid = _import_hid()
     seen = {}
     for info in hid.enumerate(LOGITECH_VID, 0):
-        if info.get("usage_page") != 0xFF00:
+        if info.get("usage_page") not in (0xFF00, 0xFF43):
             continue
         pid = info["product_id"]
         key = device_key(info["path"], pid)
         usage = info.get("usage", 0)
-        # On Windows each report has its own collection; 0x0002 = long HID++.
-        score = 2 if usage == 0x0002 else 1
+        # On Windows each report has its own collection; long HID++ is usage 0x0002 on page
+        # 0xFF00 and 0x0602 on page 0xFF43.
+        score = 2 if usage & 0xFF == 0x02 else 1
         prev = seen.get(key)
         if prev is not None and info["path"] not in prev["paths"]:
             prev["paths"].append(info["path"])
@@ -185,14 +184,17 @@ class Hidpp20:
         self.devnum = devnum
         self.timeout = timeout
         self.lock = threading.Lock()
+        self._sw_id = 0
         self._features: dict[int, int | None] = {0x0000: 0}
 
     # -- low level ---------------------------------------------------------
     def request(self, feat_index: int, function: int, params: bytes = b"") -> bytes:
-        fn = ((function & 0x0F) << 4) | SW_ID
-        msg = bytes([REPORT_LONG, self.devnum, feat_index, fn]) + params
-        msg = msg[:LONG_LEN].ljust(LONG_LEN, b"\x00")
         with self.lock:
+            # a different software id each time (8-15), so a late answer isn't taken for this one
+            self._sw_id = (self._sw_id + 1) & 7
+            fn = ((function & 0x0F) << 4) | 8 | self._sw_id
+            msg = bytes([REPORT_LONG, self.devnum, feat_index, fn]) + params
+            msg = msg[:LONG_LEN].ljust(LONG_LEN, b"\x00")
             self.t.write(msg)
             deadline = time.monotonic() + self.timeout
             while True:
@@ -205,7 +207,7 @@ class Hidpp20:
                 if r[1] != self.devnum:
                     continue
                 # HID++ 1.0 error from the receiver (device not reachable etc.)
-                if r[0] == REPORT_SHORT and r[2] == 0x8F and r[3] == feat_index:
+                if r[0] == REPORT_SHORT and r[2] == 0x8F and r[3] == feat_index and len(r) > 5 and r[4] == fn:
                     code = r[5] if len(r) > 5 else 0
                     text = HIDPP10_ERRORS.get(code, f"error {code}")
                     if code in (4, 8, 9):

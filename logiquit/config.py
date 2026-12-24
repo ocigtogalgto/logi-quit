@@ -1,4 +1,4 @@
-"""Settings saved between runs (in %APPDATA%\\OpenLogi\\config.json on Windows)."""
+"""Settings saved between runs (in %APPDATA%\\LogiQuit\\config.json on Windows)."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ DEFAULTS = {
 
 def config_path() -> Path:
     base = os.environ.get("APPDATA") or os.path.join(Path.home(), ".config")
-    return Path(base) / "OpenLogi" / "config.json"
+    return Path(base) / "LogiQuit" / "config.json"
 
 
 def load() -> dict:

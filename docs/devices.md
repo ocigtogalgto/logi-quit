@@ -1,24 +1,24 @@
 # Which mice work
 
-Open Logi asks each mouse which HID++ 2.0 features it has, so most settings don't need a
+Logi Quit asks each mouse which HID++ 2.0 features it has, so most settings don't need a
 per-model list. The parts that differ per model are the **onboard profile format** (used for
 buttons, DPI stages, polling rate and lift-off) and a few model quirks.
 
 The status below comes from [libratbag](https://github.com/libratbag/libratbag)'s device files
-(MIT licensed), compared with what Open Logi supports. Only the mice marked *tested* have been
-used with Open Logi on real hardware.
+(MIT licensed), compared with what Logi Quit supports. Only the mice marked *tested* have been
+used with Logi Quit on real hardware.
 
 ## Tested
 
 | Mouse | USB ids | Status |
 |---|---|---|
 | PRO X2 SUPERSTRIKE | receiver c54d | everything: battery, dpi stages, lift-off, hits, polling rate up to 8000 hz, buttons (profile format 8) |
-| PRO X Superlight 2 | receiver c54d | works (tested by the owner) |
+| PRO X Superlight 2 | receiver c54d | works (tested by the owner). Other projects report profile format 7 for it, which Logi Quit can now save to; those saves haven't been tried on a real mouse yet |
 
 ## Should work (profile formats 1-5, same as libratbag)
 
 Battery, DPI, polling rate and every button should work. **Reading works, but saving to the
-mouse hasn't been tested on any of these yet.** Open Logi backs up the profile before every
+mouse hasn't been tested on any of these yet.** Logi Quit backs up the profile before every
 save, and you can put it back with "restore backup".
 
 | Mouse | USB ids | Notes |
@@ -46,11 +46,23 @@ save, and you can put it back with "restore backup".
 | G305 | 4074 | needs G HUB to have saved a profile to it once (libratbag notes its user profile can't be read until then) |
 | MX518 (2019) | c08e | |
 
+## Macros
+
+A macro is a list of commands in a spare part of the mouse's memory. Logi Quit only makes them for
+profile formats where another project saw them play on a real mouse:
+
+| Format | Where it was seen | What Logi Quit writes |
+|---|---|---|
+| 2 | G502 HERO, by PeriHub | keys, clicks, waits; once or while held |
+| 3 | G PRO Wireless and G502 LIGHTSPEED, by G-Lite | the same |
+| 7 | PRO X 2 SUPERLIGHT, by reverselogitech | keys and waits, once |
+| 1, 4, 5, 8 | not confirmed | nothing; macros already there are kept |
+
 ## Partly
 
 | Mouse | Why |
 |---|---|
-| G602 | libratbag needs a special case for its profile layout; Open Logi doesn't have it yet |
+| G602 | libratbag needs a special case for its profile layout; Logi Quit doesn't have it yet |
 | MX Master / Anywhere / Vertical / Ergo, M-series | no onboard profiles: battery and DPI only, buttons need a different feature (0x1B04) that isn't added yet |
 | other new mice | not in libratbag yet; needs a report |
 

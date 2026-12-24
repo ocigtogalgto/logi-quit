@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "OL_SELF=%~f0"
-title open logi report
+title logi quit report
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=[IO.File]::ReadAllText($env:OL_SELF); $i=$s.IndexOf('#PS_'+'BEGIN#'); Invoke-Expression $s.Substring($i)"
 echo.
 pause
@@ -10,7 +10,7 @@ exit /b
 #PS_BEGIN#
 $ErrorActionPreference = 'Stop'
 $webhook = '__OPENLOGI_REPORT_WEBHOOK__'
-$issues = 'https://github.com/ocigtogalgto/open-logi/issues'
+$issues = 'https://github.com/ocigtogalgto/logi-quit/issues'
 $maxText = 4000
 
 $cs = @'
@@ -22,7 +22,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-public static class OpenLogiProbe
+public static class LogiQuitProbe
 {
     const int GENERIC_READ = unchecked((int)0x80000000);
     const int GENERIC_WRITE = 0x40000000;
@@ -168,7 +168,7 @@ public static class OpenLogiProbe
 
     static void RunInner(StringBuilder sb, List<string> summary)
     {
-        sb.AppendLine("open logi report tool v1");
+        sb.AppendLine("logi quit report tool v1");
         sb.AppendLine("time (utc): " + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss"));
         sb.AppendLine("windows: " + Environment.OSVersion.VersionString + (Environment.Is64BitOperatingSystem ? " 64-bit" : " 32-bit"));
         sb.AppendLine();
@@ -634,9 +634,12 @@ public static class OpenLogiProbe
             if (data == null) { sb.AppendLine("  sector 0x" + sec.ToString("x4") + ": ERR " + err); continue; }
             int crc = Crc16(data, data.Length - 2);
             bool crcOk = crc == ((data[data.Length - 2] << 8) | data[data.Length - 1]);
-            sb.AppendLine("  sector 0x" + sec.ToString("x4") + "  crc " + (crcOk ? "ok" : "bad"));
-            for (int off = 0; off < data.Length; off += 16)
-                sb.AppendLine("    " + off.ToString("d3") + ": " + Hex(data, off, 16));
+            sb.AppendLine("  sector 0x" + sec.ToString("x4") + "  crc " + (crcOk ? "ok" : "bad") + " (name left out)");
+            // bytes 160-207 are the profile's name, text the user may have typed
+            byte[] shown = (byte[])data.Clone();
+            if (sec != 0x0000 && sec != 0x0100 && shown.Length > 210) for (int b = 160; b < 208; b++) shown[b] = 0;
+            for (int off = 0; off < shown.Length; off += 16)
+                sb.AppendLine("    " + off.ToString("d3") + ": " + Hex(shown, off, 16));
         }
     }
 
@@ -660,20 +663,30 @@ public static class OpenLogiProbe
 
 
 Write-Host ''
-Write-Host ' open logi report'
+Write-Host ' logi quit report'
 Write-Host ' ----------------'
-Write-Host ' this sends a problem report to the open logi developer, without a github account.'
+Write-Host ' this sends a problem report to the logi quit developer, without a github account.'
 Write-Host ' it never changes anything on your mouse.'
 Write-Host ''
 
+# ask until one of the allowed letters is typed; text pasted too early must not answer a question
+function Ask([string]$question, [string]$allowed) {
+    while ($true) {
+        try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+        $a = (Read-Host $question).Trim().ToLower()
+        if ($a.Length -eq 1 -and $allowed.Contains($a)) { return $a }
+        Write-Host (' please type ' + (($allowed.ToUpper().ToCharArray()) -join ' or ') + ' and press enter.')
+    }
+}
+
 do {
     Write-Host ' describe the issue in as much detail as you can: which mouse, what you did, what happened.'
-    Write-Host ' press enter on an empty line when you are done.'
+    Write-Host ' when you are done, type END on a line of its own and press enter.'
     Write-Host ''
     $lines = @()
     while ($true) {
         $l = Read-Host
-        if ([string]::IsNullOrEmpty($l)) { break }
+        if ($null -eq $l -or $l.Trim() -eq 'end') { break }
         $lines += $l
     }
     $text = ($lines -join "`n").Trim()
@@ -683,21 +696,22 @@ do {
     Write-Host ' ---- preview ----'
     Write-Host $text
     Write-Host ' -----------------'
-    $c = Read-Host ' press C to confirm or E to edit it'
-} until ($c -match '^[cC]')
+    $c = Ask ' type C to confirm or E to write it again' 'ce'
+} until ($c -eq 'c')
 
 Write-Host ''
 Write-Host ' include your mouse''s device data? it helps add support for your mouse.'
 Write-Host ' it is read-only: usb ids, model name, firmware, supported features, battery, dpi'
-Write-Host ' and the settings saved on the mouse. no names, serial numbers or files.'
-$withData = (Read-Host ' include it? (Y/N)') -match '^[yY]'
+Write-Host ' and the settings saved on the mouse (buttons, dpi, polling rate). no serial numbers,'
+Write-Host ' no profile names, no files.'
+$withData = (Ask ' include it? (Y/N)' 'yn') -eq 'y'
 
 $logPath = $null
-$logs = Join-Path $env:APPDATA 'OpenLogi\logs'
+$logs = Join-Path $env:APPDATA 'LogiQuit\logs'
 if (Test-Path $logs) {
     $newest = Get-ChildItem $logs -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest) {
-        if ((Read-Host (' also attach the newest open logi crash log (' + $newest.Name + ')? (Y/N)')) -match '^[yY]') { $logPath = $newest.FullName }
+        if ((Ask (' also attach the newest logi quit crash log (' + $newest.Name + ')? (Y/N)') 'yn') -eq 'y') { $logPath = $newest.FullName }
     }
 }
 
@@ -706,8 +720,8 @@ if ($withData) {
     Write-Host ' reading your logitech devices, move the mouse so it is awake...'
     try {
         Add-Type -TypeDefinition $cs -Language CSharp
-        $data = [OpenLogiProbe]::Run()
-        Write-Host (' devices read: ' + [OpenLogiProbe]::Found)
+        $data = [LogiQuitProbe]::Run()
+        Write-Host (' devices read: ' + [LogiQuitProbe]::Found)
     } catch {
         $data = 'could not read devices: ' + $_.Exception.Message
         Write-Host (' ' + $data)
@@ -719,13 +733,15 @@ Write-Host ' ready to send:'
 Write-Host ('   - your description (' + $text.Length + ' characters)')
 if ($data) { Write-Host '   - device data' } else { Write-Host '   - no device data' }
 if ($logPath) { Write-Host '   - the newest crash log' }
-Write-Host ' it goes to the open logi developer''s discord channel. don''t include passwords or personal details.'
-$go = (Read-Host ' send it? Y to send, N to only save it') -match '^[yY]'
+Write-Host ' it goes to the logi quit developer''s discord channel. don''t include passwords or personal details.'
+$go = (Ask ' send it? Y to send, N to only save it' 'yn') -eq 'y'
 
-$dir = Join-Path $env:APPDATA 'OpenLogi\reports'
+$dir = Join-Path $env:APPDATA 'LogiQuit\reports'
 try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { $dir = $env:TEMP }
-$stamp = Get-Date -Format 'yyyy-MM-dd-HHmm'
+$stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
 $saved = Join-Path $dir ("report-$stamp.txt")
+$n = 2
+while (Test-Path $saved) { $saved = Join-Path $dir ("report-$stamp-$n.txt"); $n++ }
 $all = "== description ==`n$text`n"
 if ($data) { $all += "`n== device data ==`n$data`n" }
 if ($logPath) { $all += "`n== crash log ==`n" + [IO.File]::ReadAllText($logPath) + "`n" }
@@ -750,7 +766,7 @@ function Send-Report {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds(60)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd('OpenLogiReport/0.1')
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd('LogiQuitReport/0.1')
     $form = New-Object System.Net.Http.MultipartFormDataContent
     $json = '{"content":"report from Report.bat","allowed_mentions":{"parse":[]}}'
     $form.Add((New-Object System.Net.Http.StringContent($json, [Text.Encoding]::UTF8, 'application/json')), 'payload_json')
@@ -763,7 +779,7 @@ function Send-Report {
         $f.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('text/plain; charset=utf-8')
         $form.Add($f, "files[$i]", $parts[$i][0])
     }
-    return $client.PostAsync($webhook, $form).Result
+    return $client.PostAsync($webhook, $form).GetAwaiter().GetResult()
 }
 
 $why = $null
@@ -785,7 +801,10 @@ try {
     elseif ($code -eq 429) { $why = 'too many reports are being sent right now' }
     else { $why = "the server answered $code" }
 } catch {
-    $why = 'no connection (' + $_.Exception.Message + ')'
+    # only the innermost text, and never the address: it is a secret
+    $ex = $_.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $why = 'no connection (' + $ex.Message.Replace($webhook, 'discord') + ')'
 }
 Write-Host ''
 Write-Host (' could not send: ' + $why + '.')

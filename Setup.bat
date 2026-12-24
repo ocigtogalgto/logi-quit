@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo Open Logi setup
+echo Logi Quit setup
 echo.
 call findpy.bat
 if not defined PY (
@@ -23,10 +23,10 @@ if not defined PY (
 )
 if not exist ".venv\Scripts\python.exe" (
   echo Creating virtual environment...
-  "%PY%" -m venv .venv || (echo Could not create .venv & pause & exit /b 1)
+  %PY% -m venv .venv || (echo Could not create .venv & pause & exit /b 1)
 )
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || (echo pip install failed & pause & exit /b 1)
 echo.
-echo Done. Start Open Logi with OpenLogi.bat
+echo Done. Start Logi Quit with LogiQuit.bat
 pause

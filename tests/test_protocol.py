@@ -4,8 +4,8 @@ Run: python -m unittest discover tests
 import collections
 import unittest
 
-from openlogi.device import MODE_HOST, MODE_ONBOARD, Mouse, parse_dpi_list
-from openlogi.hidpp import DeviceOffline, HidppError
+from logiquit.device import MODE_HOST, MODE_ONBOARD, Mouse, parse_dpi_list
+from logiquit.hidpp import DeviceOffline, HidppError
 
 FEATURES = [0x0000, 0x0001, 0x0003, 0x0005, 0x1004, 0x2201, 0x8061, 0x8100]
 
@@ -22,6 +22,7 @@ class FakeSuperlight:
         self.mode = MODE_ONBOARD
         self.name = b"PRO X SUPERLIGHT 2"
         self.writes = []
+        self.kind = 3
 
     def _reply(self, r, payload):
         self.out.append(bytes([0x11, r[1], r[2], r[3]]) + bytes(payload).ljust(16, b"\0"))
@@ -60,6 +61,8 @@ class FakeSuperlight:
         elif feat == 0x0005:
             if fn == 0:
                 self._reply(r, [len(self.name)])
+            elif fn == 2:
+                self._reply(r, [self.kind])
             else:
                 self._reply(r, self.name[p[0]:p[0] + 16])
         elif feat == 0x1004:
@@ -139,6 +142,22 @@ class Tests(unittest.TestCase):
             self.m.set_report_rate(8000)  # refused while on onboard memory
         self.assertEqual(self.m.apply(rate=8000)["rate"], 8000)
         self.assertEqual(self.fake.rate_idx, 6)
+
+    def test_dpi_zero(self):
+        with self.assertRaises(ValueError):
+            self.m.apply(dpi=0)
+        self.assertEqual(self.fake.mode, MODE_ONBOARD)
+
+    def test_only_mice(self):
+        self.assertTrue(self.m.is_mouse())
+        self.fake.kind = 0
+        self.assertFalse(self.m.is_mouse())
+
+    def test_late_answer_is_not_taken(self):
+        self.m.get_dpi()
+        old = bytes([0x11, 1, FEATURES.index(0x2201), (2 << 4) | 0x0B, 0, 0xFF, 0xFF]).ljust(20, b"\0")
+        self.fake.out.append(old)
+        self.assertEqual(self.m.get_dpi(), 800)
 
     def test_mode_switch(self):
         self.m.set_mode(MODE_HOST)

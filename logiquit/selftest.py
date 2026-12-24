@@ -29,7 +29,7 @@ def step(name, fn):
 
 
 def main():
-    log(f"Open Logi self-test  {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    log(f"Logi Quit self-test  {time.strftime('%Y-%m-%d %H:%M:%S')}")
     log(f"Python {sys.version.split()[0]} on {platform.platform()}")
     try:
         import hid

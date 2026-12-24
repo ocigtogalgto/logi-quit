@@ -4,7 +4,7 @@ __pycache__/
 *.log
 *-log.txt
 onboard-backup.json
-openlogi-report.txt
+logiquit-report.txt
 rust/target/
-OpenLogi.exe
+LogiQuit.exe
 build-log.txt

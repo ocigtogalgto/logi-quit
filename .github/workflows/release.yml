@@ -20,11 +20,12 @@ jobs:
   build:
     runs-on: windows-latest
     env:
-      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+      # a manual run only publishes the tag that was typed in, never the one it was started on
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || (inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -35,6 +36,10 @@ jobs:
           OPENLOGI_REPORT_WEBHOOK: ${{ secrets.OPENLOGI_REPORT_WEBHOOK }}
         run: |
           if (-not $env:OPENLOGI_REPORT_WEBHOOK) { throw "Add the OPENLOGI_REPORT_WEBHOOK secret before tagging a release." }
+          # the app and Report.bat only accept this form, anything else would release with sending switched off
+          if ($env:OPENLOGI_REPORT_WEBHOOK -cnotmatch '^https://discord\.com/api/webhooks/\d+/[\w-]+$') {
+            throw "The OPENLOGI_REPORT_WEBHOOK secret must look like https://discord.com/api/webhooks/<number>/<token>, with nothing before or after it."
+          }
 
       - name: Version must match the tag
         if: env.RELEASE_TAG != ''
@@ -60,29 +65,38 @@ jobs:
           OPENLOGI_REPORT_WEBHOOK: ${{ secrets.OPENLOGI_REPORT_WEBHOOK }}
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item rust/target/release/openlogi.exe dist/OpenLogi.exe
+          Copy-Item rust/target/release/logiquit.exe dist/LogiQuit.exe
           $bat = [IO.File]::ReadAllText("report/Report.bat")
           if ($env:OPENLOGI_REPORT_WEBHOOK) { $bat = $bat.Replace("__OPENLOGI_REPORT_WEBHOOK__", $env:OPENLOGI_REPORT_WEBHOOK) }
           $bat = $bat.Replace("`r`n", "`n").Replace("`n", "`r`n")
           [IO.File]::WriteAllText("dist/Report.bat", $bat, (New-Object System.Text.UTF8Encoding($false)))
-          $he = (Get-FileHash dist/OpenLogi.exe -Algorithm SHA256).Hash.ToLower()
+          $errors = $null
+          $ps = $bat.Substring($bat.IndexOf("#PS_BEGIN#"))
+          [System.Management.Automation.Language.Parser]::ParseInput($ps, [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { throw "Report.bat has a syntax error: $($errors[0])" }
+          if ($env:RELEASE_TAG) {
+            if ($bat.Contains("__OPENLOGI_REPORT_WEBHOOK__")) { throw "Report.bat still has the placeholder in it." }
+            $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("dist/LogiQuit.exe"))
+            if (-not $exe.Contains($env:OPENLOGI_REPORT_WEBHOOK)) { throw "LogiQuit.exe was built without the report address." }
+          }
+          $he = (Get-FileHash dist/LogiQuit.exe -Algorithm SHA256).Hash.ToLower()
           $hb = (Get-FileHash dist/Report.bat -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$he  OpenLogi.exe`n$hb  Report.bat`n")
+          [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$he  LogiQuit.exe`n$hb  Report.bat`n")
           $notes = [IO.File]::ReadAllText(".github/release-notes.md").Replace("__SHA_EXE__", $he).Replace("__SHA_BAT__", $hb)
           [IO.File]::WriteAllText("dist/notes.md", $notes)
 
       # this machine has no graphics card, so it also proves the no-OpenGL window works
       - name: The app must open and draw its window
         shell: powershell
-        run: ./.github/smoke-test.ps1 dist/OpenLogi.exe
+        run: ./.github/smoke-test.ps1 dist/LogiQuit.exe
 
       - name: Upload test build (manual runs)
         if: env.RELEASE_TAG == ''
         uses: actions/upload-artifact@v4
         with:
-          name: openlogi-test-build
+          name: logiquit-test-build
           path: |
-            dist/OpenLogi.exe
+            dist/LogiQuit.exe
             dist/Report.bat
             dist/SHA256SUMS.txt
             dist/window-*.png
@@ -96,10 +110,20 @@ jobs:
           # works both when the tag was pushed with git and when it was made on the
           # GitHub website (which creates the release page first)
           $tag = $env:RELEASE_TAG
-          gh release view $tag *> $null
+          # pwsh goes on after a failed program, so every step has to be checked
+          function Gh { & gh.exe @args; if ($LASTEXITCODE) { throw "gh $($args[0..1] -join ' ') failed" } }
+          $files = "dist/LogiQuit.exe", "dist/Report.bat", "dist/SHA256SUMS.txt"
+          & gh.exe release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/OpenLogi.exe dist/Report.bat dist/SHA256SUMS.txt --clobber
-            gh release edit $tag --title "Open Logi $tag" --notes-file dist/notes.md
+            Gh release upload $tag @files --clobber
+            Gh release edit $tag --title "Logi Quit $tag" --notes-file dist/notes.md
           } else {
-            gh release create $tag dist/OpenLogi.exe dist/Report.bat dist/SHA256SUMS.txt --title "Open Logi $tag" --notes-file dist/notes.md
+            Gh release create $tag @files --title "Logi Quit $tag" --notes-file dist/notes.md
+          }
+          # what people download has to be what was built
+          New-Item -ItemType Directory check | Out-Null
+          Gh release download $tag --dir check
+          foreach ($f in $files) {
+            $name = Split-Path $f -Leaf
+            if ((Get-FileHash $f).Hash -ne (Get-FileHash "check/$name").Hash) { throw "$name on the release page is not the file that was built" }
           }

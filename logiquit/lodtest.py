@@ -9,7 +9,7 @@ from .onboard import Onboard
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "lodtest-log.txt"
-BACKUP = Path(os.environ.get("APPDATA", str(ROOT))) / "OpenLogi" / "backups"
+BACKUP = Path(os.environ.get("APPDATA", str(ROOT))) / "LogiQuit" / "backups"
 out = []
 
 
@@ -75,8 +75,10 @@ def test(m):
             log(f"by hand, {LOD_NAMES[lod]}: sheets =",
                 ask(f"set to {LOD_NAMES[lod].upper()}. How many sheets until the cursor stops? "))
     finally:
-        ob._write_raw(sec, orig)
         ok = ob.read_sector(sec) == orig
+        if not ok:
+            ob._write_verified(sec, orig)
+            ok = True
         ob.reload(sec)
         time.sleep(0.3)
         log("your setting is back:", ok, "stored", stored(ob, sec), "live", live(m), show=True)

@@ -11,6 +11,7 @@ Older formats (1-5) keep the buttons at 32 and G-shift at 96.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -27,11 +28,8 @@ ZERO_BASED_MODELS = {0x4079, 0xC088, 0x4093, 0xC094, 0xC097, 0xC07E, 0xC08F, 0x4
                      0xC087, 0x4070, 0xC081, 0x4053, 0xC091, 0x4087, 0xC086, 0x4067,
                      0xC085, 0xC08C, 0xC084, 0xC092, 0xC09D, 0xC07F, 0xC080, 0x4074}
 
-# byte holding the stage used at power-on (0-based); format 8 confirmed by DpiTest
-DEFAULT_STAGE_BYTE = {f: 1 for f in range(1, 6)}
-
 # profile format -> (buttons offset, G-shift buttons offset)
-LAYOUTS = {8: (48, 112)}
+LAYOUTS = {7: (48, 112), 8: (48, 112)}
 for _f in range(1, 6):
     LAYOUTS[_f] = (32, 96)
 
@@ -93,6 +91,9 @@ KEYS.update({"0": 0x27, "enter": 0x28, "esc": 0x29, "backspace": 0x2A, "tab": 0x
              "pagedown": 0x4E, "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52})
 KEYS.update({f"f{i}": 0x3A + i - 1 for i in range(1, 13)})
 KEYS.update({f"f{i}": 0x68 + i - 13 for i in range(13, 25)})
+KEYS.update({"numlock": 0x53, "numdiv": 0x54, "nummult": 0x55, "numminus": 0x56, "numplus": 0x57,
+             "numenter": 0x58, "num0": 0x62, "numdot": 0x63, "iso": 0x64, "menu": 0x65})
+KEYS.update({f"num{i}": 0x59 + i - 1 for i in range(1, 10)})
 KEY_NAMES = {v: k for k, v in KEYS.items()}
 ALIASES = {"control": "ctrl", "escape": "esc", "return": "enter", "del": "delete",
            "pgup": "pageup", "pgdn": "pagedown", "windows": "win", "cmd": "win",
@@ -107,7 +108,12 @@ def parse_keys(text: str) -> tuple[int, int]:
         raise ValueError("no key given")
     for p in parts:
         p = ALIASES.get(p, p)
-        if p in MODIFIERS:
+        raw = re.fullmatch(r"key(?:0x)?([0-9a-f]{2})", p)  # what keys_text shows for other keys
+        if raw:
+            if key:
+                raise ValueError("only one non-modifier key is allowed")
+            key = int(raw.group(1), 16)
+        elif p in MODIFIERS:
             mods |= MODIFIERS[p]
         elif p in KEYS:
             if key:
@@ -121,7 +127,7 @@ def parse_keys(text: str) -> tuple[int, int]:
 def keys_text(mods: int, key: int) -> str:
     names = [n for n, bit in MODIFIERS.items() if mods & bit]
     if key:
-        names.append(KEY_NAMES.get(key, f"key 0x{key:02X}"))
+        names.append(KEY_NAMES.get(key, f"key {key:02x}"))
     return "+".join(names) or "nothing"
 
 
@@ -146,6 +152,10 @@ def encode(action: dict) -> bytes:
 
 def decode(rec: bytes) -> dict:
     """4-byte record -> action dict (type 'other' if not understood)."""
+    if rec == b"\xff\xff\xff\xff":
+        return {"type": "disabled"}
+    if rec[0] >> 4 == 0 and rec[1]:
+        return {"type": "macro", "raw": rec.hex()}
     if rec[0] >> 4 == 0x8:
         kind, val = rec[1], (rec[2] << 8) | rec[3]
         if kind == 0x01:
@@ -178,6 +188,8 @@ def describe(action: dict) -> str:
         return "Disabled"
     if t == "function":
         return action["function"]
+    if t == "macro":
+        return "Macro (kept)"
     return f"Other ({action.get('raw', '?')})"
 
 # ------------------------------------------------------------ memory -------
@@ -280,51 +292,87 @@ class Onboard:
                     log=lambda *_: None) -> int:
         """changes: {button index (0-based): action}. Returns the sector written."""
         off, shift_off = self.layout
-        sector = self.active_sector()
-        if not 1 <= sector < min(self.sector_count, 0x100):
-            raise HidppError(3, f"refusing to write sector 0x{sector:04X}")
-        old = self.read_sector(sector)
-        if len(old) != self.sector_size or not crc_ok(old):
-            raise HidppError(3, "current profile checksum is wrong; not touching it")
-        # Sanity check: every button slot must hold a record we recognise,
-        # otherwise the layout guess is wrong for this device.
-        for i in range(self.button_count):
-            rec = old[off + 4 * i: off + 4 * i + 4]
-            if rec[0] >> 4 not in (0x8, 0x9) and rec != b"\xff\xff\xff\xff":
-                raise HidppError(3, f"unexpected data in button slot {i + 1} ({rec.hex()}); "
-                                    "layout not recognised, nothing written")
-        if backup_dir:
+
+        def m(b):
+            for idx, action in changes.items():
+                if not 0 <= idx < self.button_count:
+                    raise ValueError(f"no button {idx + 1}")
+                rec = encode(action)
+                x, y = off + 4 * idx, shift_off + 4 * idx
+                # keep the G-shift layer in step if it mirrored the normal layer
+                if b[y:y + 4] == b[x:x + 4]:
+                    b[y:y + 4] = rec
+                b[x:x + 4] = rec
+        return self.patch_profile(m, backup_dir, log, "buttons")
+
+    def _write_verified(self, sector: int, data: bytes):
+        """Write a sector and read it back; up to 3 attempts, also when the mouse stops answering."""
+        last: Exception = NoReply("no reply from the mouse")
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.3)
+            try:
+                self._write_raw(sector, data)
+                if self.read_sector(sector) == data:
+                    return
+                last = HidppError(4, "write did not verify")
+            except (HidppError, NoReply, OSError) as e:
+                last = e
+        raise last
+
+    def _check_buttons(self, data: bytes):
+        """Every button must hold a record we know (macro, 8x key/click, 9x function, FF off),
+        otherwise the layout is a wrong guess for this mouse."""
+        off, _ = self.layout
+        recs = [data[off + 4 * i: off + 4 * i + 4] for i in range(self.button_count)]
+        # 00 xx = play macro (01: from ROM), 10 = stop it, 20 = stop all (Solaar, ButtonBehavior)
+        ok = all(r[0] in (0, 1, 0x10, 0x11, 0x20) or r[0] >> 4 in (8, 9) or r == b"\xff" * 4
+                 for r in recs)
+        if not ok or not any(r[0] >> 4 in (8, 9) for r in recs):
+            raise HidppError(3, "layout not recognised, nothing written")
+
+    def model_key(self) -> str:
+        """Same name as the exe uses, so its 'restore backup' list shows these backups too."""
+        try:
+            r = self.h.call(0x0003, 0)
+        except (HidppError, NoReply):
+            return "unknown"
+        ids = [(r[i] << 8) | r[i + 1] for i in (7, 9, 11)]
+        return "-".join(f"{m:04x}" for m in ids if m) or "unknown"
+
+    def _backup(self, backup_dir: Path, sector: int, data: bytes, tag: str) -> str:
+        model, now = self.model_key(), int(time.time())
+        body = json.dumps({"model": model, "sector": sector, "data": data.hex(), "tag": tag,
+                           "time": now, "format": self.profile_format})
+        try:
             backup_dir.mkdir(parents=True, exist_ok=True)
-            name = f"profile-{sector:04X}-{time.strftime('%Y%m%d-%H%M%S')}.json"
-            (backup_dir / name).write_text(json.dumps({
-                "sector": sector, "info": self.raw_info.hex(), "data": old.hex()}), "utf-8")
-            log(f"backup saved: {name}")
-        new = bytearray(old)
-        for idx, action in changes.items():
-            if not 0 <= idx < self.button_count:
-                raise ValueError(f"no button {idx + 1}")
-            rec = encode(action)
-            a = off + 4 * idx
-            b = shift_off + 4 * idx
-            # keep the G-shift layer in step if it mirrored the normal layer
-            if new[b:b + 4] == new[a:a + 4]:
-                new[b:b + 4] = rec
-            new[a:a + 4] = rec
-        new = with_crc(bytes(new))
-        if new == old:
-            log("nothing to change")
-            return sector
-        self._write_raw(sector, new)
-        back = self.read_sector(sector)
-        if back != new:
-            log("read-back mismatch, restoring backup")
-            self._write_raw(sector, old)
-            if self.read_sector(sector) != old:
-                raise HidppError(4, "write failed AND restore failed; the mouse will use its "
-                                    "built-in default profile. Re-run to restore from backup.")
-            raise HidppError(4, "write did not verify; original profile restored")
+            n = 1
+            while True:
+                name = f"profile-{model}-{sector:04X}-{now}-{tag}" + (f"-{n}" if n > 1 else "") + ".json"
+                try:
+                    with open(backup_dir / name, "x", encoding="utf-8") as f:
+                        f.write(body)
+                    return name
+                except FileExistsError:
+                    n += 1
+        except OSError as e:
+            raise HidppError(3, f"couldn't write the backup file ({e.strerror}), so the mouse "
+                                "wasn't touched") from e
+
+    def _save(self, sector: int, old: bytes, new: bytes, backup_dir: Path | None, tag: str, log):
+        if backup_dir:
+            log(f"backup saved: {self._backup(backup_dir, sector, old, tag)}")
+        try:
+            self._write_verified(sector, new)
+        except (HidppError, NoReply, OSError) as e:
+            try:
+                self._write_verified(sector, old)
+            except (HidppError, NoReply, OSError):
+                raise HidppError(6, f"{e}. your previous settings couldn't be put back either. wake "
+                                    "the mouse and run: logiquit-cli.bat restore") from e
+            self.reload(sector)
+            raise HidppError(6, f"{e}. your previous settings were put back") from e
         self.reload(sector)
-        return sector
 
     def button_names(self) -> list[str]:
         """Name each button after what it does in the factory profile."""
@@ -342,7 +390,7 @@ class Onboard:
         return names
 
     def rate_index(self, sector: int | None = None) -> int:
-        return self.read_sector(sector or self.active_sector())[0]
+        return self.read_sector(sector or self.active_sector())[self.rate_at]
 
     # polling rate byte: format 8 stores an index (0=125 .. 6=8000 Hz, measured on the
     # PRO X2 SUPERSTRIKE); older formats store the interval in ms (1 = 1000 Hz)
@@ -359,35 +407,28 @@ class Onboard:
     def patch_profile(self, mutate, backup_dir: Path | None = None, log=lambda *_: None,
                       tag: str = "edit") -> int:
         """Read the active profile, let mutate(bytearray) change it, write it back safely."""
-        off, _ = self.layout
+        self.layout
         sector = self.active_sector()
         if not 1 <= sector < min(self.sector_count, 0x100):
             raise HidppError(3, f"refusing to write sector 0x{sector:04X}")
         old = self.read_sector(sector)
         if len(old) != self.sector_size or not crc_ok(old):
             raise HidppError(3, "current profile checksum is wrong; not touching it")
-        for i in range(self.button_count):
-            rec = old[off + 4 * i: off + 4 * i + 4]
-            if rec[0] >> 4 not in (0x8, 0x9) and rec != b"\xff\xff\xff\xff":
-                raise HidppError(3, "layout not recognised, nothing written")
+        self._check_buttons(old)
         new = bytearray(old)
         mutate(new)
         new = with_crc(bytes(new))
         if new == old:
+            log("nothing to change")
             self.reload(sector)
             return sector
-        if backup_dir:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            name = f"profile-{sector:04X}-{time.strftime('%Y%m%d-%H%M%S')}-{tag}.json"
-            (backup_dir / name).write_text(json.dumps({
-                "sector": sector, "info": self.raw_info.hex(), "data": old.hex()}), "utf-8")
-            log(f"backup saved: {name}")
-        self._write_raw(sector, new)
-        if self.read_sector(sector) != new:
-            self._write_raw(sector, old)
-            raise HidppError(4, "write did not verify; original profile restored")
-        self.reload(sector)
+        self._save(sector, old, new, backup_dir, tag, log)
         return sector
+
+    @property
+    def rate_at(self) -> int:
+        """Newer formats keep two polling rates: byte 0 for the receiver, byte 1 for the cable."""
+        return 1 if self.profile_format >= 6 and self.h.devnum == 0xFF else 0
 
     def set_rate_index(self, idx: int, backup_dir: Path | None = None,
                        log=lambda *_: None) -> int:
@@ -395,18 +436,18 @@ class Onboard:
             raise ValueError("rate index must be 0-6")
 
         def m(b):
-            if b[0] > 8:
-                raise HidppError(3, f"unexpected rate byte {b[0]:#x}; nothing written")
-            b[0] = idx
+            if b[self.rate_at] > 8:
+                raise HidppError(3, f"unexpected rate byte {b[self.rate_at]:#x}; nothing written")
+            b[self.rate_at] = idx
         return self.patch_profile(m, backup_dir, log, "rate")
 
     def set_rate_hz(self, hz: int, backup_dir: Path | None = None, log=lambda *_: None) -> int:
         byte = self.rate_byte(hz)
 
         def m(b):
-            if b[0] > 8:
-                raise HidppError(3, f"unexpected rate byte {b[0]:#x}; nothing written")
-            b[0] = byte
+            if b[self.rate_at] > 8:
+                raise HidppError(3, f"unexpected rate byte {b[self.rate_at]:#x}; nothing written")
+            b[self.rate_at] = byte
         return self.patch_profile(m, backup_dir, log, "rate")
 
     # DPI stages: format 8 = 5 x (X le16, Y le16, LOD) at offset 4;
@@ -418,7 +459,7 @@ class Onboard:
             if self.profile_format >= 6:
                 o = 4 + 5 * i
                 x = d[o] | (d[o + 1] << 8)
-                out.append({"dpi": x, "lod": d[o + 4]})
+                out.append({"dpi": 0 if x == 0xFFFF else x, "lod": d[o + 4]})
             else:
                 o = 3 + 2 * i
                 x = d[o] | (d[o + 1] << 8)
@@ -427,12 +468,21 @@ class Onboard:
 
     def set_stages(self, dpis: list[int], lod: int | None = None, default: int | None = None,
                    backup_dir: Path | None = None, log=lambda *_: None) -> int:
-        dpis = [int(x) for x in dpis][:5]
+        dpis = [int(x) for x in dpis if int(x) > 0][:5]
+        if not dpis:
+            raise ValueError("enter at least one dpi stage")
+        wide = self.profile_format >= 6
+        start_at, sniper_at = (2, 3) if wide else (1, 2)
+
+        def stage(b, i):
+            o = 4 + 5 * i if wide else 3 + 2 * i
+            return b[o] | (b[o + 1] << 8)
 
         def m(b):
+            sniper = stage(b, b[sniper_at]) if b[sniper_at] < 5 else 0
             for i in range(5):
                 v = dpis[i] if i < len(dpis) else 0
-                if self.profile_format >= 6:
+                if wide:
                     o = 4 + 5 * i
                     b[o:o + 4] = bytes([v & 0xFF, v >> 8, v & 0xFF, v >> 8])
                     if lod is not None:
@@ -440,19 +490,44 @@ class Onboard:
                 else:
                     o = 3 + 2 * i
                     b[o:o + 2] = (bytes([v & 0xFF, v >> 8]) if v else b"\xff\xff")
-            if default is not None and default < len(dpis):
-                b[DEFAULT_STAGE_BYTE.get(self.profile_format, 1)] = default
+            if default is not None or wide:
+                b[start_at] = min(default or 0, len(dpis) - 1)
+            # keep the sniper button on the same dpi, or at least on a stage that exists
+            b[sniper_at] = dpis.index(sniper) if sniper in dpis else min(b[sniper_at], len(dpis) - 1)
         return self.patch_profile(m, backup_dir, log, "dpi")
 
-    def restore(self, backup_file: Path):
-        d = json.loads(Path(backup_file).read_text("utf-8"))
-        sector, data = d["sector"], bytes.fromhex(d["data"])
-        if len(data) != self.sector_size or not crc_ok(data) or not 1 <= sector < 0x100:
-            raise HidppError(3, "backup file is not valid")
-        self._write_raw(sector, data)
-        if self.read_sector(sector) != data:
-            raise HidppError(4, "restore did not verify")
-        self.reload(sector)
+    def set_hits(self, values: bytes, backup_dir: Path | None = None) -> int:
+        """Format 8 keeps the hits settings at 0x26 (left, right) and loads them at power-on."""
+        def m(b):
+            for a, r, h in (b[0x26:0x29], b[0x29:0x2C]):
+                if not 1 <= a >> 2 <= 10 or r >> 2 > 5 or h >> 2 > 5 or a & 3 or r & 2 or h & 3:
+                    raise HidppError(3, "the hits settings in the profile look odd, nothing written")
+            b[0x26:0x2C] = values
+        return self.patch_profile(m, backup_dir, tag="hits")
+
+    def restore(self, backup_file: Path, backup_dir: Path | None = None):
+        try:
+            d = json.loads(Path(backup_file).read_text("utf-8"))
+            sector, data = d["sector"], bytes.fromhex(d["data"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise HidppError(3, f"backup file can't be read ({e})") from e
+        if len(data) != self.sector_size or not crc_ok(data) or not 1 <= sector < min(self.sector_count, 0x100):
+            raise HidppError(3, "backup file is not valid for this mouse")
+        if d.get("format") not in (None, 0, self.profile_format) or d.get("model") not in (None, self.model_key()):
+            raise HidppError(3, "that backup is from a different kind of mouse")
+        if d.get("extra"):
+            raise HidppError(3, "that backup has macros in it, restore it with the LogiQuit.exe app")
+        if sector not in [s for s, _ in self.directory()]:
+            raise HidppError(3, "that backup is for a profile slot this mouse doesn't have")
+        self._check_buttons(data)
+        now = self.read_sector(sector)
+        if now == data:
+            self.reload(sector)
+        elif crc_ok(now):
+            self._save(sector, now, data, backup_dir, "before-restore", lambda *_: None)
+        else:  # damaged: nothing worth putting back
+            self._write_verified(sector, data)
+            self.reload(sector)
 
     def reload(self, sector: int):
         """Make the mouse use the freshly written profile."""

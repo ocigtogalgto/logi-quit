@@ -1,7 +1,10 @@
 """High-level control of a Logitech G mouse (built for the PRO X SUPERLIGHT 2)."""
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .hidpp import (DeviceOffline, Hidpp20, HidppError, HidTransport, NoReply,
                     find_hidpp_interfaces)
@@ -45,6 +48,10 @@ RATE_IGNORED_MODELS = ()
 
 MODE_ONBOARD = 1
 MODE_HOST = 2
+
+
+def _backup_dir() -> Path:
+    return Path(os.environ.get("APPDATA", ".")) / "LogiQuit" / "backups"
 
 
 @dataclass
@@ -130,7 +137,7 @@ class Mouse:
                 except NoReply:
                     asleep.append(f"#{n}:no-reply")
                     continue
-                if major >= 2:
+                if major >= 2 and m.is_mouse():
                     mine.append(m)
             if mine:
                 found += mine
@@ -166,13 +173,24 @@ class Mouse:
         self.t.close()
 
     def alive(self) -> bool:
-        try:
-            self.h.ping()
-            return True
-        except (HidppError, NoReply, OSError):
-            return False
+        for _ in range(2):  # one lost answer is not a mouse that went away
+            try:
+                self.h.ping()
+                return True
+            except NoReply:
+                continue
+            except (HidppError, OSError):
+                return False
+        return False
 
     # -- info --------------------------------------------------------------
+    def is_mouse(self) -> bool:
+        """0x0005 function 2 = device type: 3 mouse, 5 trackball; keyboards are not for this app."""
+        try:
+            return not self.h.has(F_NAME) or self.h.call(F_NAME, 2)[0] in (3, 5)
+        except (HidppError, NoReply):
+            return True
+
     def name(self) -> str:
         if not self.h.has(F_NAME):
             return self.iface_name
@@ -275,18 +293,9 @@ class Mouse:
         if lod not in LOD_NAMES or not self.lod_supported():
             raise HidppError(9, "lift-off distance can't be changed on this device")
         from .onboard import Onboard
-        ob = None
-        if self.h.has(F_ONBOARD_PROFILES):
-            try:
-                ob = Onboard(self.h)
-                if ob.profile_format < 6:
-                    ob = None
-            except HidppError:
-                ob = None
-        if ob:
-            import os
-            from pathlib import Path
-            backup = Path(os.environ.get("APPDATA", ".")) / "OpenLogi" / "backups"
+        ob = Onboard(self.h) if self.h.has(F_ONBOARD_PROFILES) else None
+        if ob and ob.profile_format >= 6:
+            backup = _backup_dir()
 
             def m(b):
                 for i in range(5):
@@ -295,7 +304,11 @@ class Mouse:
         else:
             cur = self._ext_dpi_params()
             self.h.call(F_EXT_DPI, 6, bytes([0, cur[1], cur[2], cur[5], cur[6], lod]))
-        now = self.get_lod()
+        for _ in range(5):  # the sensor can need a moment
+            now = self.get_lod()
+            if now == lod:
+                break
+            time.sleep(0.15)
         if now != lod:
             raise HidppError(5, f"wrote lift-off {LOD_NAMES[lod]} but the mouse reports "
                                 f"{LOD_NAMES.get(now, now)}")
@@ -317,13 +330,33 @@ class Mouse:
         return {"actuation": r[1] >> 2, "rapid": (r[2] >> 2) if r[2] & 1 else 0,
                 "haptics": r[3] >> 2}
 
-    def set_hits(self, button: int, actuation: int, rapid: int, haptics: int) -> dict:
-        caps = self.hits_caps()
+    def save_hits(self, values: list[dict]) -> bool:
+        """Save both buttons in the profile and use them now. False: this mouse's profile has
+        no place for them, so they last until the mouse is turned off."""
+        from .onboard import Onboard
+        saved = False
+        if self.h.has(F_ONBOARD_PROFILES):
+            ob = Onboard(self.h)
+            if ob.profile_format == 8:
+                caps = self.hits_caps()
+                b = b"".join(self._hits_bytes(caps, v["actuation"], v["rapid"], v["haptics"])
+                             for v in values[:2])
+                ob.set_hits(b, _backup_dir())
+                saved = True
+        for i, v in enumerate(values):
+            self.set_hits(i, v["actuation"], v["rapid"], v["haptics"])
+        return saved
+
+    @staticmethod
+    def _hits_bytes(caps: dict, actuation: int, rapid: int, haptics: int) -> bytes:
         if not (1 <= actuation <= caps["actuation"] and 0 <= rapid <= caps["rapid"]
                 and 0 <= haptics <= caps["haptics"]):
             raise ValueError("value out of range")
-        rt = (rapid << 2) | 1 if rapid else (1 << 2)
-        self.h.call(F_ANALOG_BUTTONS, 1, bytes([button, actuation << 2, rt, haptics << 2]))
+        return bytes([actuation << 2, (rapid << 2) | 1 if rapid else 1 << 2, haptics << 2])
+
+    def set_hits(self, button: int, actuation: int, rapid: int, haptics: int) -> dict:
+        b = self._hits_bytes(self.hits_caps(), actuation, rapid, haptics)
+        self.h.call(F_ANALOG_BUTTONS, 1, bytes([button]) + b)
         now = self.get_hits(button)
         want = {"actuation": actuation, "rapid": rapid, "haptics": haptics}
         if now != want:
@@ -385,11 +418,8 @@ class Mouse:
         hz = min(rates, key=lambda r: abs(r - hz))
         pr = self._profile_rate()
         if pr:
-            import os
-            from pathlib import Path
             ob, _ = pr
-            backup = Path(os.environ.get("APPDATA", ".")) / "OpenLogi" / "backups"
-            ob.set_rate_hz(hz, backup)
+            ob.set_rate_hz(hz, _backup_dir())
             now = self.get_report_rate()
             if now != hz:
                 raise HidppError(5, f"wrote {hz} Hz but the profile reads back {now} Hz")
@@ -424,9 +454,11 @@ class Mouse:
             self.set_mode(MODE_HOST)
 
     def apply(self, dpi: int | None = None, rate: int | None = None) -> dict:
+        if dpi is not None and dpi <= 0:
+            raise ValueError("dpi must be more than 0")
         self.ensure_host_mode()
         out = {}
-        if dpi:
+        if dpi is not None:
             out["dpi"] = self.set_dpi(dpi)
         if rate:
             out["rate"] = self.set_report_rate(rate)

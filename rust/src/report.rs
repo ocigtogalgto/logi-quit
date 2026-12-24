@@ -6,7 +6,7 @@ use crate::hid::{enumerate, Hidpp};
 use crate::onboard::{crc_ok, Onboard};
 use std::path::PathBuf;
 
-pub const ISSUES_URL: &str = "https://github.com/ocigtogalgto/open-logi/issues";
+pub const ISSUES_URL: &str = "https://github.com/ocigtogalgto/logi-quit/issues";
 pub const MAX_TEXT: usize = 4000;
 
 /// Webhook baked in by the release build from a GitHub secret; absent in local builds.
@@ -24,6 +24,22 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
 }
 
+/// Bytes 1-4 of the firmware info are the number of this one mouse.
+fn without_serial(r: &[u8]) -> Vec<u8> {
+    let mut r = r.to_vec();
+    r[1..5].fill(0);
+    r
+}
+
+/// The profile's name is text the user may have typed (bytes 160-207).
+fn without_name(sector: u16, d: &[u8]) -> Vec<u8> {
+    let mut d = d.to_vec();
+    if sector != 0 && sector != 0x0100 && d.len() > 210 {
+        d[160..208].fill(0);
+    }
+    d
+}
+
 fn raw(out: &mut String, h: &Hidpp, label: &str, feat: u16, func: u8, p: &[u8]) {
     let r = match h.call(feat, func, p) {
         Ok(r) => hex(&r),
@@ -35,7 +51,7 @@ fn raw(out: &mut String, h: &Hidpp, label: &str, feat: u16, func: u8, p: &[u8]) 
 /// Read-only dump of every Logitech device: ids, features, firmware, battery,
 /// dpi, polling rate, controls, hits and the onboard profiles. Writes nothing.
 pub fn device_dump() -> String {
-    let mut s = format!("open logi {} device report\n\n", env!("CARGO_PKG_VERSION"));
+    let mut s = format!("logi quit {} device report\n\n", env!("CARGO_PKG_VERSION"));
     match enumerate() {
         Ok(list) => {
             s.push_str(&format!("logitech hid++ interfaces: {}\n", list.len()));
@@ -68,7 +84,7 @@ pub fn device_dump() -> String {
             }
         }
         if let Ok(r) = h.call(0x0003, 0, &[]) {
-            s.push_str(&format!("firmware info: {}\n", hex(&r)));
+            s.push_str(&format!("firmware info (without the serial number): {}\n", hex(&without_serial(&r))));
             for i in 0..r[0].min(8) {
                 raw(&mut s, h, &format!("firmware entity {i}"), 0x0003, 1, &[i]);
             }
@@ -126,8 +142,8 @@ pub fn device_dump() -> String {
             for sec in sectors {
                 match ob.read_sector(sec) {
                     Ok(d) => {
-                        s.push_str(&format!("  sector {sec:04x} crc {}\n", if crc_ok(&d) { "ok" } else { "bad" }));
-                        for (i, c) in d.chunks(16).enumerate() {
+                        s.push_str(&format!("  sector {sec:04x} crc {} (name left out)\n", if crc_ok(&d) { "ok" } else { "bad" }));
+                        for (i, c) in without_name(sec, &d).chunks(16).enumerate() {
                             s.push_str(&format!("    {:03}: {}\n", i * 16, hex(c)));
                         }
                     }
@@ -139,16 +155,9 @@ pub fn device_dump() -> String {
     s
 }
 
-fn stamp() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    crate::config::fmt_time(t).replace(' ', "-").replace(':', "").replace("-utc", "")
-}
-
 /// Everything in one text file, kept even when sending works.
 pub fn save(r: &Report) -> std::io::Result<PathBuf> {
     let dir = crate::config::dir().join("reports");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("report-{}.txt", stamp()));
     let mut s = format!("== description ==\n{}\n", r.description);
     if let Some(d) = &r.device_data {
         s.push_str(&format!("\n== device data ==\n{d}\n"));
@@ -156,14 +165,13 @@ pub fn save(r: &Report) -> std::io::Result<PathBuf> {
     if let Some((name, l)) = &r.log {
         s.push_str(&format!("\n== {name} ==\n{l}\n"));
     }
-    std::fs::write(&path, s)?;
-    Ok(path)
+    crate::config::write_new(&dir, &format!("report-{}", crate::config::stamp()), "txt", &s)
 }
 
 /// Body for Discord: no ping can ever go out, user text only as a file.
 pub fn payload_json() -> String {
     format!(
-        "{{\"content\":\"report from open logi {}\",\"allowed_mentions\":{{\"parse\":[]}}}}",
+        "{{\"content\":\"report from logi quit {}\",\"allowed_mentions\":{{\"parse\":[]}}}}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -189,14 +197,14 @@ pub fn multipart(r: &Report, boundary: &str) -> Vec<u8> {
 
 #[cfg(windows)]
 pub fn send(r: &Report) -> Result<(), String> {
-    let url = webhook().ok_or("sending isn't set up in this copy of open logi")?;
+    let url = webhook().ok_or("sending isn't set up in this copy of logi quit")?;
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     let agent = ureq::AgentBuilder::new()
         .tls_connector(std::sync::Arc::new(tls))
         .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("OpenLogi/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("LogiQuit/", env!("CARGO_PKG_VERSION")))
         .build();
-    let boundary = format!("openlogi{}", stamp().replace('-', ""));
+    let boundary = format!("logiquit{}", crate::config::stamp().replace('-', ""));
     let body = multipart(r, &boundary);
     for attempt in 0..2 {
         let res = agent
@@ -218,7 +226,8 @@ pub fn send(r: &Report) -> Result<(), String> {
                     format!("the server answered {code}")
                 })
             }
-            Err(e) => return Err(format!("no connection ({e})")),
+            // not the whole error: its text has the address in it, which is a secret
+            Err(e) => return Err(format!("no connection ({})", e.kind())),
         }
     }
     Err("too many reports are being sent right now".into())
@@ -232,6 +241,19 @@ pub fn send(_r: &Report) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_serial_and_no_name() {
+        assert_eq!(without_serial(&[1, 0xAA, 0xBB, 0xCC, 0xDD, 0, 6, 0x40]), [1, 0, 0, 0, 0, 0, 6, 0x40]);
+        let d = without_name(1, &[7; 255]);
+        assert!(d[160..208].iter().all(|b| *b == 0) && d[..160].iter().chain(&d[208..]).all(|b| *b == 7));
+        assert_eq!(without_name(0, &[7; 255]), [7; 255]);
+        let _w = crate::fake::world(vec![crate::fake::dev("ALPHA", 0xAB, 8, &[800])]);
+        let dump = device_dump();
+        assert!(dump.contains("ALPHA") && dump.contains("sector 0001 crc ok"));
+        let line = dump.lines().find(|l| l.starts_with("firmware info")).unwrap();
+        assert!(!line.contains("ab"), "{line}");
+    }
+
     #[test]
     fn no_pings_and_text_only_in_files() {
         let r = Report { description: "@everyone hi".into(), device_data: None, log: None };

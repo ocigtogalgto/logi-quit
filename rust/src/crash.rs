@@ -2,7 +2,7 @@
 //! write a log file, and tells the user exactly where it was saved.
 use std::path::PathBuf;
 
-const TITLE: &str = "open logi";
+const TITLE: &str = "logi quit";
 
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -20,7 +20,7 @@ pub fn install_panic_hook() {
 /// Tell the user what went wrong and offer a log file.
 pub fn report(what: &str) {
     let q = format!(
-        "open logi ran into a problem and has to close.\n\n{what}\n\n\
+        "logi quit ran into a problem and has to close.\n\n{what}\n\n\
          do you want to create a log file you can attach to a report?"
     );
     if ask(&q) {
@@ -41,19 +41,15 @@ pub fn logs_dir() -> PathBuf {
 
 /// Newest log file, for the report tool to offer.
 pub fn newest_log() -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(logs_dir()).ok()?.flatten().map(|e| e.path()).collect();
-    v.sort();
-    v.pop()
+    let logs = std::fs::read_dir(logs_dir()).ok()?.flatten().map(|e| e.path());
+    logs.max_by_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()))
 }
 
 fn write_log(what: &str) -> std::io::Result<PathBuf> {
     let dir = logs_dir();
-    std::fs::create_dir_all(&dir)?;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let stamp = crate::config::fmt_time(t).replace(' ', "-").replace(':', "").replace("-utc", "");
-    let path = dir.join(format!("openlogi-{stamp}.log"));
     let mut s = String::new();
-    s.push_str(&format!("open logi {}\n", env!("CARGO_PKG_VERSION")));
+    s.push_str(&format!("logi quit {}\n", env!("CARGO_PKG_VERSION")));
     s.push_str(&format!("time: {}\n", crate::config::fmt_time(t)));
     s.push_str(&format!("windows: {}\n", windows_version()));
     s.push_str(&format!("problem: {what}\n\nlogitech devices (usb ids only):\n"));
@@ -67,8 +63,7 @@ fn write_log(what: &str) -> std::io::Result<PathBuf> {
         Ok(_) => s.push_str("  none found\n"),
         Err(e) => s.push_str(&format!("  couldn't list: {e}\n")),
     }
-    std::fs::write(&path, s)?;
-    Ok(path)
+    crate::config::write_new(&dir, &format!("logiquit-{}", crate::config::stamp()), "log", &s)
 }
 
 #[cfg(windows)]

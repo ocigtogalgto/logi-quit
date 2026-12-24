@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .device import Mouse
-from .onboard import BUTTONS_OFFSET, Onboard, crc_ok
+from .onboard import Onboard, crc_ok
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,8 +21,8 @@ def main():
     out.append(f"mode: {m.get_mode()}  active profile: {m.h.call(0x8100, 4)[:2].hex()}")
     backup = {}
     try:
-        dsec, entries = ob.directory()
-        out.append(f"directory sector 0x{dsec:04X}: {[(hex(s), e) for s, e in entries]}")
+        entries = ob.directory()
+        out.append(f"directory: {[(hex(s), e) for s, e in entries]}")
     except Exception as e:
         out.append(f"directory: ERROR {e}")
         entries = []
@@ -41,11 +41,12 @@ def main():
         for off in range(0, len(data), 16):
             out.append(f"  {off:3d}: {data[off:off + 16].hex(' ')}")
         if not empty and s not in (0x0000, 0x0100):
-            dpis = [int.from_bytes(data[3 + 2 * i:5 + 2 * i], "little") for i in range(5)]
-            btns = [data[BUTTONS_OFFSET + 4 * i:BUTTONS_OFFSET + 4 * i + 4].hex()
-                    for i in range(ob.button_count)]
-            out.append(f"  parsed: rate_byte={data[0]} dpi_idx={data[1]} dpis={dpis}")
-            out.append(f"  buttons: {btns}")
+            try:
+                off, _ = ob.layout
+                out.append(f"  parsed: header={data[:4].hex(' ')} dpis={[x['dpi'] for x in ob.read_stages(s)]}")
+                out.append(f"  buttons: {[data[off + 4 * i:off + 4 * i + 4].hex() for i in range(ob.button_count)]}")
+            except Exception as e:
+                out.append(f"  not parsed: {e}")
     m.close()
     (ROOT / "onboard-dump.txt").write_text("\n".join(out) + "\n", "utf-8")
     (ROOT / "onboard-backup.json").write_text(json.dumps(backup, indent=1), "utf-8")

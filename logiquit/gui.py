@@ -48,13 +48,14 @@ class Worker(threading.Thread):
         self.mouse: Mouse | None = None
         self.cfg = config.load()
         self.stop = False
+        self.last = None  # name of the mouse on screen, also while it sleeps
 
     def submit(self, fn, *a):
         self.jobs.put((fn, a))
 
     def run(self):
         last_poll = 0.0
-        while not self.stop:
+        while not (self.stop and self.jobs.empty()):
             try:
                 fn, a = self.jobs.get(timeout=0.25)
                 self._safe(fn, *a)
@@ -73,6 +74,8 @@ class Worker(threading.Thread):
             self._drop(f"lost contact with the mouse: {e}")
         except RuntimeError as e:
             self._drop(str(e))
+        except Exception as e:  # a bug must not stop the worker, or every later click does nothing
+            self.post("toast", f"that didn't work: {type(e).__name__}: {e}")
 
     def _drop(self, msg):
         if self.mouse:
@@ -89,12 +92,18 @@ class Worker(threading.Thread):
             except (HidppError, NoReply):
                 names.append("unknown mouse")
         want = self.cfg.get("mouse")
-        pick = names.index(want) if want in names else 0
+        if self.last and self.last not in names and want not in names:
+            for x in mice:
+                x.close()
+            raise DeviceOffline(8, "asleep")  # wait for it, don't silently show another mouse
+        pick = names.index(want) if want in names else names.index(self.last) if self.last else 0
+        self.last = names[pick]
         self.mouse = mice[pick]
         for i, x in enumerate(mice):
             if i != pick and x.t is not self.mouse.t:
                 x.t.close()
         self.post("mice", {"names": names, "current": names[pick]})
+        self.cfg["mouse"] = names[pick]
         m = self.mouse
         if self.cfg["software_mode"] and self.cfg["reapply_on_reconnect"]:
             self._apply_saved()
@@ -189,7 +198,7 @@ class Worker(threading.Thread):
         config.save(self.cfg)
         self._refresh()
         self.post("toast", "using onboard memory" if mode == MODE_ONBOARD
-                  else "software mode: open logi settings applied")
+                  else "software mode: logi quit settings applied")
 
     def job_flash_buttons(self, changes):
         if not self.mouse:
@@ -215,6 +224,8 @@ class Worker(threading.Thread):
             return
         m = self.mouse
         caps = m.dpi_caps()
+        # empty stages are dropped, so count only the filled ones before the active one
+        active = sum(1 for x in stages[:active] if x > 0) if stages[active] > 0 else 0
         stages = [caps.snap(x) for x in stages if x > 0]
         if not stages:
             self.post("toast", "no dpi stages to save")
@@ -242,6 +253,8 @@ class Worker(threading.Thread):
             return
         try:
             self.mouse.set_lod(lod)
+            self.cfg["software_mode"] = self.mouse.get_mode() == MODE_HOST
+            config.save(self.cfg)
         except HidppError as e:
             if isinstance(e, DeviceOffline):
                 raise
@@ -255,8 +268,7 @@ class Worker(threading.Thread):
         if not self.mouse:
             return
         try:
-            for b, v in enumerate(values):
-                self.mouse.set_hits(b, v["actuation"], v["rapid"], v["haptics"])
+            saved = self.mouse.save_hits(values)
         except (HidppError, ValueError) as e:
             if isinstance(e, DeviceOffline):
                 raise
@@ -264,7 +276,8 @@ class Worker(threading.Thread):
             self._read_hits()
             return
         self._read_hits()
-        self.post("toast", "hits settings saved to the mouse")
+        self.post("toast", "hits settings saved to the mouse" if saved
+                  else "hits settings changed, until the mouse is turned off")
 
     def job_switch(self, name):
         self.cfg["mouse"] = name
@@ -273,6 +286,8 @@ class Worker(threading.Thread):
             self.mouse.close()
         self.mouse = None
         self._connect()
+        if self.last != name:
+            self.post("toast", f"{name} didn't answer. move it to wake it, then pick it again")
 
     def job_save_cfg(self, cfg):
         self.cfg.update(cfg)
@@ -341,7 +356,7 @@ class App:
 
     def _build(self):
         r = self.root
-        r.title("open logi")
+        r.title("logi quit")
         r.configure(bg=BLACK)
         r.minsize(540, 560)
         self._style()
@@ -360,8 +375,7 @@ class App:
                                     state="readonly", width=28)
         self.pick_cb.pack(side="left", padx=(8, 0))
         self.pick_cb.bind("<<ComboboxSelected>>",
-                          lambda _e: self._send(self.worker.job_switch,
-                                               self._mouse_names.get(self.pick_var.get())))
+                          lambda _e: self._switch())
 
         body = ttk.Frame(r, padding=(18, 4, 18, 8))
         body.pack(fill="both", expand=True)
@@ -435,6 +449,7 @@ class App:
         self.btn_box = ttk.Frame(p, style="Panel.TFrame")
         self.btn_box.pack(fill="x")
         self.btn_rows = []
+        self.btn_saved = {}
         brow = ttk.Frame(p, style="Panel.TFrame")
         brow.pack(fill="x", pady=(8, 0))
         self.flash_btn = ttk.Button(brow, text="save to mouse", command=self._flash_buttons)
@@ -504,11 +519,17 @@ class App:
             return
         self.worker.submit(fn, *a)
 
+    def _switch(self):
+        self._send(self.worker.job_switch, self._mouse_names.get(self.pick_var.get()))
+        self.dev = None  # nothing can be saved until the new mouse is on screen
+
     def _use_stage(self, i):
         try:
             dpi = int(self.stage_vars[i].get())
         except ValueError:
-            self._toast("dpi must be a number")
+            dpi = 0
+        if dpi <= 0:
+            self._toast("dpi must be a number above 0")
             return
         self.active_stage = i
         self._paint_stages()
@@ -524,7 +545,8 @@ class App:
         changes = {}
         for idx, choice, keys, _ent in self.btn_rows:
             label = choice.get()
-            if label not in BUTTON_CHOICES:
+            # only changed buttons, so one this app can't show never blocks the others
+            if label not in BUTTON_CHOICES or (label, keys.get()) == self.btn_saved.get(idx):
                 continue
             action = dict(BUTTON_CHOICES[label])
             if action["type"] == "keys":
@@ -536,6 +558,7 @@ class App:
                 action["keys"] = keys.get().lower()
             changes[idx] = action
         if not changes:
+            self._toast("no button was changed")
             return
         self.mode_var.set(MODE_ONBOARD)
         self._send(self.worker.job_flash_buttons, changes)
@@ -544,6 +567,7 @@ class App:
         for w in self.btn_box.winfo_children():
             w.destroy()
         self.btn_rows = []
+        self.btn_saved = {}
         if d["buttons"] is None:
             self.flash_btn.state(["disabled"])
             self.btn_note.configure(text=lc(f"not available: {d['error']}"))
@@ -572,6 +596,7 @@ class App:
             else:
                 choice.set(lc(describe(a)))
             self.btn_rows.append((idx, choice, keys, ent))
+            self.btn_saved[idx] = (choice.get(), keys.get())
         self._sync_key_entries()
 
     def _on_mice(self, d):
@@ -602,7 +627,7 @@ class App:
         stages = []
         for v in self.stage_vars:
             try:
-                stages.append(int(v.get()))
+                stages.append(int(v.get().strip() or 0))
             except ValueError:
                 self._toast("dpi stages must be numbers")
                 return
@@ -620,7 +645,7 @@ class App:
         stages = []
         for v in self.stage_vars:
             try:
-                stages.append(int(v.get()))
+                stages.append(int(v.get().strip() or 0))
             except ValueError:
                 stages.append(800)
         self.worker.submit(self.worker.job_save_cfg, {
@@ -699,7 +724,9 @@ class App:
         self._toast(text)
 
     def _quit(self):
+        self.root.withdraw()
         self.worker.stop = True
+        self.worker.join(60)  # let a running save finish, half a save can damage the profile
         self.root.destroy()
 
 

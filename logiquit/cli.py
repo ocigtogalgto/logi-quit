@@ -1,8 +1,9 @@
-"""Command line: python -m openlogi <command>"""
+"""Command line: python -m logiquit <command>"""
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 from .device import FEATURE_NAMES, MODE_HOST, MODE_ONBOARD, Mouse
 from .hidpp import DeviceOffline, HidppError, NoReply, find_hidpp_interfaces
@@ -65,6 +66,24 @@ def cmd_rate(args):
     m.close()
 
 
+def cmd_restore(args):
+    from . import config
+    from .onboard import Onboard
+    folder = config.config_path().parent / "backups"
+    m = _open()
+    ob = Onboard(m.h)
+    if args.file:
+        ob.restore(args.file, folder)
+        print("Restored. The profile from before is in the backups folder.")
+    else:
+        files = sorted(folder.glob("profile-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        print(f"Backups in {folder}, newest first:" if files else f"No backups in {folder}")
+        for f in files[:20]:
+            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(f.stat().st_mtime))}  {f.name}")
+        print("To put one back: logiquit-cli.bat restore \"<full path of the file>\"")
+    m.close()
+
+
 def cmd_battery(_):
     m = _open()
     b = m.battery()
@@ -83,8 +102,8 @@ def cmd_mode(args):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="openlogi",
-                                description="Open Logi: control a Logitech PRO X SUPERLIGHT 2")
+    p = argparse.ArgumentParser(prog="logiquit",
+                                description="Logi Quit: control a Logitech PRO X SUPERLIGHT 2")
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("gui", help="open the window (default)")
     sub.add_parser("list", help="list Logitech receivers/mice").set_defaults(fn=cmd_list)
@@ -97,6 +116,9 @@ def main(argv=None):
     s = sub.add_parser("rate", help="get or set polling rate in Hz")
     s.add_argument("value", type=int, nargs="?")
     s.set_defaults(fn=cmd_rate)
+    s = sub.add_parser("restore", help="list the profile backups, or put one back")
+    s.add_argument("file", nargs="?")
+    s.set_defaults(fn=cmd_restore)
     sub.add_parser("battery", help="show battery").set_defaults(fn=cmd_battery)
     s = sub.add_parser("mode", help="onboard memory or software mode")
     s.add_argument("value", choices=["onboard", "software"], nargs="?")
@@ -107,7 +129,7 @@ def main(argv=None):
         return gui_main()
     try:
         args.fn(args)
-    except (HidppError, NoReply) as e:
+    except (HidppError, NoReply, ValueError, OSError) as e:
         sys.exit(f"Device error: {e}")
 
 
