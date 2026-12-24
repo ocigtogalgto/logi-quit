@@ -76,9 +76,9 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item rust/target/release/logiquit.exe dist/LogiQuit.exe
-          Copy-Item rust/target/i686-pc-windows-msvc/release/logiquit.exe dist/LogiQuit-32bit.exe
+          Copy-Item rust/target/i686-pc-windows-msvc/release/logiquit.exe dist/LogiQuit_x86.exe
           # the two must not get mixed up: 0x8664 is 64-bit, 0x14c is 32-bit
-          foreach ($x in @("LogiQuit.exe", 0x8664), @("LogiQuit-32bit.exe", 0x14c)) {
+          foreach ($x in @("LogiQuit.exe", 0x8664), @("LogiQuit_x86.exe", 0x14c)) {
             $b = [IO.File]::ReadAllBytes("dist/$($x[0])")
             $type = [BitConverter]::ToUInt16($b, [BitConverter]::ToInt32($b, 0x3c) + 4)
             if ($type -ne $x[1]) { throw "$($x[0]) was built for the wrong kind of windows" }
@@ -93,15 +93,15 @@ jobs:
           if ($errors) { throw "Report.bat has a syntax error: $($errors[0])" }
           if ($env:RELEASE_TAG) {
             if ($bat.Contains("__OPENLOGI_REPORT_WEBHOOK__")) { throw "Report.bat still has the placeholder in it." }
-            foreach ($x in "LogiQuit.exe", "LogiQuit-32bit.exe") {
+            foreach ($x in "LogiQuit.exe", "LogiQuit_x86.exe") {
               $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("dist/$x"))
               if (-not $exe.Contains($env:OPENLOGI_REPORT_WEBHOOK)) { throw "$x was built without the report address." }
             }
           }
           $he = (Get-FileHash dist/LogiQuit.exe -Algorithm SHA256).Hash.ToLower()
-          $h32 = (Get-FileHash dist/LogiQuit-32bit.exe -Algorithm SHA256).Hash.ToLower()
+          $h32 = (Get-FileHash dist/LogiQuit_x86.exe -Algorithm SHA256).Hash.ToLower()
           $hb = (Get-FileHash dist/Report.bat -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$he  LogiQuit.exe`n$h32  LogiQuit-32bit.exe`n$hb  Report.bat`n")
+          [IO.File]::WriteAllText("dist/SHA256SUMS.txt", "$he  LogiQuit.exe`n$h32  LogiQuit_x86.exe`n$hb  Report.bat`n")
           $notes = [IO.File]::ReadAllText(".github/release-notes.md").Replace("__SHA_EXE__", $he).Replace("__SHA_EXE32__", $h32).Replace("__SHA_BAT__", $hb)
           [IO.File]::WriteAllText("dist/notes.md", $notes)
 
@@ -110,7 +110,7 @@ jobs:
         shell: powershell
         run: |
           ./.github/smoke-test.ps1 dist/LogiQuit.exe
-          ./.github/smoke-test.ps1 dist/LogiQuit-32bit.exe
+          ./.github/smoke-test.ps1 dist/LogiQuit_x86.exe
 
       - name: Upload test build (manual runs)
         if: env.RELEASE_TAG == ''
@@ -119,7 +119,7 @@ jobs:
           name: logiquit-test-build
           path: |
             dist/LogiQuit.exe
-            dist/LogiQuit-32bit.exe
+            dist/LogiQuit_x86.exe
             dist/Report.bat
             dist/SHA256SUMS.txt
             dist/window-*.png
@@ -135,7 +135,7 @@ jobs:
           $tag = $env:RELEASE_TAG
           # pwsh goes on after a failed program, so every step has to be checked
           function Gh { & gh.exe @args; if ($LASTEXITCODE) { throw "gh $($args[0..1] -join ' ') failed" } }
-          $files = "dist/LogiQuit.exe", "dist/LogiQuit-32bit.exe", "dist/Report.bat", "dist/SHA256SUMS.txt"
+          $files = "dist/LogiQuit.exe", "dist/LogiQuit_x86.exe", "dist/Report.bat", "dist/SHA256SUMS.txt"
           & gh.exe release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             Gh release upload $tag @files --clobber

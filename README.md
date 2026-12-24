@@ -11,7 +11,7 @@ Logi Quit works with Logitech G mice. It is not affiliated with or endorsed by L
 ## Download and first run
 
 1. Download **`LogiQuit.exe`** from the [latest release](../../releases/latest).
-   It's one portable file: no installer, no Python. On 32-bit Windows 10, get **`LogiQuit-32bit.exe`**
+   It's one portable file: no installer, no Python. On 32-bit Windows 10, get **`LogiQuit_x86.exe`**
    instead (Settings > System > About shows which one you have).
 2. Double-click it. Windows will probably say **"Windows protected your PC"**, because the
    file isn't signed with a paid certificate and will never be. Click **More info**, then **Run anyway**.
