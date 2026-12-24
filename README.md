@@ -11,7 +11,8 @@ Logi Quit works with Logitech G mice. It is not affiliated with or endorsed by L
 ## Download and first run
 
 1. Download **`LogiQuit.exe`** from the [latest release](../../releases/latest).
-   It's one portable file: no installer, no Python.
+   It's one portable file: no installer, no Python. On 32-bit Windows 10, get **`LogiQuit-32bit.exe`**
+   instead (Settings > System > About shows which one you have).
 2. Double-click it. Windows will probably say **"Windows protected your PC"**, because the
    file isn't signed with a paid certificate and will never be. Click **More info**, then **Run anyway**.
 3. Close G HUB first, including its tray icon. If both run, G HUB overwrites your settings.
@@ -76,7 +77,8 @@ from being saved.
 
 ## Older PCs
 
-Logi Quit needs 64-bit Windows 10 or 11. It normally draws with OpenGL; if that isn't available it
+Logi Quit needs Windows 10 or 11. There is a separate file for 32-bit Windows 10, which hasn't been
+tried on a 32-bit PC yet; Windows 11 is always 64-bit. It normally draws with OpenGL; if that isn't available it
 switches to drawing without the graphics card by itself. To force that (it also uses less memory),
 start it with `LogiQuit.exe --software`.
 

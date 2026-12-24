@@ -13,11 +13,12 @@ public static class W {
 "@
 [W]::SetProcessDPIAware() | Out-Null
 $full = (Resolve-Path $Exe).Path
+$proc = [IO.Path]::GetFileNameWithoutExtension($full)
 
 function Check($name, $argList) {
   if ($argList) { Start-Process $full -ArgumentList $argList } else { Start-Process $full }
   Start-Sleep 12
-  $p = @(Get-Process LogiQuit -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+  $p = @(Get-Process $proc -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
   if (-not $p) { throw "$name`: no window is open" }
   $p = $p[0]
   $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine
@@ -30,16 +31,16 @@ function Check($name, $argList) {
   $bmp = New-Object Drawing.Bitmap $w, $h
   $g = [Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-  $bmp.Save((Join-Path (Split-Path $full) "window-$name.png"))
+  $bmp.Save((Join-Path (Split-Path $full) "window-$proc-$name.png"))
   $blue = 0
   for ($y = 0; $y -lt $h; $y++) { for ($x = 0; $x -lt [Math]::Min($w, 400); $x++) {
     $c = $bmp.GetPixel($x, $y)
     if ($c.R -eq 0 -and $c.G -eq 184 -and $c.B -eq 252) { $blue++ }
   } }
   $mb = [Math]::Round($p.WorkingSet64 / 1MB)
-  Write-Output "::notice::$name`: window ${w}x$h, drawn with $mode, $blue blue pixels, $mb MB ram"
+  Write-Output "::notice::$proc $name`: window ${w}x$h, drawn with $mode, $blue blue pixels, $mb MB ram"
   $closed = $p.CloseMainWindow() -and $p.WaitForExit(5000)
-  Get-Process LogiQuit -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process $proc -ErrorAction SilentlyContinue | Stop-Process -Force
   if ($h -lt 500) { throw "$name`: that is a message box, not the app window" }
   if ($blue -lt 50) { throw "$name`: the window is empty" }
   if (-not $closed) { throw "$name`: the window did not close" }

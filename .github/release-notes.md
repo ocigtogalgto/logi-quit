@@ -25,6 +25,7 @@ Logi Quit works with Logitech G mice. It is not affiliated with or endorsed by L
 ## Download
 
 - **LogiQuit.exe**: the app
+- **LogiQuit-32bit.exe**: the app for 32-bit Windows 10 (not tried on a 32-bit PC yet)
 - **Report.bat**: send a problem report if the app won't start (the app has its own "send report" button)
 
 Windows will probably say **"Windows protected your PC"**, because the file isn't signed.
@@ -52,6 +53,7 @@ To change DPI and keep everything else, edit the stages and press "save stages t
 
 ```
 __SHA_EXE__  LogiQuit.exe
+__SHA_EXE32__  LogiQuit-32bit.exe
 __SHA_BAT__  Report.bat
 ```
 
